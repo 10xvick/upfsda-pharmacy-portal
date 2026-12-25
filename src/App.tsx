@@ -28,9 +28,9 @@ import { autoMapHeaders, extractSheetId, mapCsvRows } from './utils';
 
 type RoleView = 'client' | 'public' | 'qr' | 'admin';
 
-const CLIENT_ID_STORAGE_KEY = 'upfsda_google_client_id';
 const MAPPING_STORAGE_KEY = 'upfsda_csv_mapping_v1';
 const THEME_STORAGE_KEY = 'upfsda_theme';
+const GOOGLE_CLIENT_ID = ((import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined) ?? '').trim();
 
 function getInitialTheme(): 'light' | 'dark' {
   const attr = document.documentElement.getAttribute('data-theme');
@@ -56,16 +56,6 @@ const EMPTY_PHARMACY: PharmacyInfo = {
   last_updated: '',
 };
 
-function getInitialClientId(): string {
-  const fromEnv = (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined) ?? '';
-  if (fromEnv.trim()) return fromEnv.trim();
-  try {
-    return localStorage.getItem(CLIENT_ID_STORAGE_KEY) ?? '';
-  } catch {
-    return '';
-  }
-}
-
 function formatDate(iso: string): string {
   if (!iso) return 'Not saved yet';
   const d = new Date(iso);
@@ -76,8 +66,6 @@ function formatDate(iso: string): string {
 export default function App() {
   const [role, setRole] = createSignal<RoleView>('client');
   const [theme, setTheme] = createSignal<'light' | 'dark'>(getInitialTheme());
-  const [clientId, setClientId] = createSignal(getInitialClientId());
-  const [clientIdDraft, setClientIdDraft] = createSignal(getInitialClientId());
 
   // OAuth session state
   const [accessToken, setAccessToken] = createSignal('');
@@ -161,19 +149,6 @@ export default function App() {
     setErrorMsg('');
   }
 
-  function persistClientId() {
-    const trimmed = clientIdDraft().trim();
-    setClientId(trimmed);
-    try {
-      if (trimmed) localStorage.setItem(CLIENT_ID_STORAGE_KEY, trimmed);
-      else localStorage.removeItem(CLIENT_ID_STORAGE_KEY);
-    } catch {
-      // ignore storage errors
-    }
-    setErrorMsg('');
-    setStatusMsg(trimmed ? 'Saved Google OAuth Client ID.' : 'Cleared Google OAuth Client ID.');
-  }
-
   async function loadPublicById(id: string, bypassCache = false) {
     setBusy(true);
     clearMessages();
@@ -237,14 +212,13 @@ export default function App() {
 
   async function signInWithGoogle() {
     clearMessages();
-    if (!clientId()) {
-      setErrorMsg('Configure your Google OAuth 2.0 Web Client ID in the Admin tab first.');
-      setRole('admin');
+    if (!GOOGLE_CLIENT_ID) {
+      setErrorMsg('VITE_GOOGLE_CLIENT_ID is missing from the build configuration.');
       return;
     }
     setBusy(true);
     try {
-      const { accessToken: token, expiresAt } = await requestGoogleAccessToken(clientId(), 'select_account');
+      const { accessToken: token, expiresAt } = await requestGoogleAccessToken(GOOGLE_CLIENT_ID, 'select_account');
       setAccessToken(token);
       setTokenExpiresAt(expiresAt);
 
@@ -525,11 +499,6 @@ export default function App() {
               <button class="btn primary" disabled={busy()} onClick={() => void signInWithGoogle()}>
                 {busy() ? 'Connecting…' : 'Sign in with Google'}
               </button>
-              <Show when={!clientId()}>
-                <button class="btn" onClick={() => setRole('admin')}>
-                  Configure OAuth Client ID
-                </button>
-              </Show>
             </div>
           </section>
         </Show>
@@ -980,31 +949,15 @@ export default function App() {
       {/* ==================== ADMIN VIEW ==================== */}
       <Show when={role() === 'admin'}>
         <section class="card">
-          <h3 style={{ margin: '0 0 10px' }}>Google OAuth 2.0 Setup</h3>
-          <p class="muted" style={{ margin: '0 0 12px' }}>
-            In Google Cloud Console: enable <strong>Google Drive API</strong> and <strong>Google Sheets API</strong>,
-            add <code>{origin()}</code> to <em>Authorized JavaScript origins</em>, and paste your Web Client ID below.
-          </p>
-          <div class="row-inline">
-            <input
-              type="text"
-              style={{ flex: '1 1 360px' }}
-              placeholder="123456789-abcdef.apps.googleusercontent.com"
-              value={clientIdDraft()}
-              onInput={(e) => setClientIdDraft(e.currentTarget.value)}
-            />
-            <button type="button" class="btn primary" onClick={persistClientId}>
-              Save Client ID
-            </button>
-          </div>
-        </section>
-
-        <section class="card">
-          <h3 style={{ margin: '0 0 10px' }}>Diagnostics &amp; Controls</h3>
+          <h3 style={{ margin: '0 0 10px' }}>Diagnostics &amp; Sheet Controls</h3>
           <div class="meta-grid" style={{ 'margin-bottom': '14px' }}>
             <div class="meta-item">
               <span>Current Origin</span>
               <code>{origin()}</code>
+            </div>
+            <div class="meta-item">
+              <span>OAuth Configured</span>
+              <strong>{GOOGLE_CLIENT_ID ? 'Yes (build-time)' : 'Missing'}</strong>
             </div>
             <div class="meta-item">
               <span>GIS Script Loaded</span>

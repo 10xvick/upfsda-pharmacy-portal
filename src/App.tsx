@@ -305,7 +305,9 @@ export default function App() {
       await savePortalData(token, id, updatedInfo, stock());
       setInfo(updatedInfo);
       setDirty(false);
-      setStatusMsg(`Saved profile + ${stock().length} stock rows to Google Sheet.`);
+      setStatusMsg(`Saved profile + ${stock().length} stock rows to Google Sheet. Opening your QR Poster…`);
+      setRole('qr');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save to Google Sheet.');
     } finally {
@@ -583,6 +585,9 @@ export default function App() {
                   <button class="btn primary" disabled={busy()} onClick={() => void saveChangesToSheet()}>
                     {dirty() ? 'Save Changes to Sheet *' : 'Save to Google Sheet'}
                   </button>
+                  <button class="btn" onClick={() => setRole('qr')}>
+                    View QR Poster
+                  </button>
                   <button
                     class="btn"
                     onClick={() => {
@@ -591,7 +596,7 @@ export default function App() {
                       void loadPublicById(sheetId(), true);
                     }}
                   >
-                    Test Public View
+                    Open Public View
                   </button>
                 </Show>
                 <button class="btn" onClick={signOut}>
@@ -1105,6 +1110,19 @@ export default function App() {
               <div class="poster-url">{publicPortalUrl()}</div>
             </div>
             <div class="row-inline no-print" style={{ 'justify-content': 'center', 'margin-top': '16px' }}>
+              <button
+                type="button"
+                class="btn"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(publicPortalUrl());
+                  setStatusMsg('Copied public QR link to clipboard.');
+                }}
+              >
+                Copy Public Link
+              </button>
+              <a class="btn" href={publicPortalUrl()} target="_blank" rel="noreferrer">
+                Open Public Page
+              </a>
               <button type="button" class="btn primary" onClick={() => window.print()}>
                 Print Poster
               </button>

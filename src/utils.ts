@@ -132,7 +132,6 @@ export function autoMapHeaders(headers: string[]): Record<StockColumnKey, number
 
 export function mapCsvRows(rows: string[][], mapping: Record<StockColumnKey, number>): StockItem[] {
   return rows
-    .filter((row) => row.some((c) => c.trim().length > 0))
     .map((row) => {
       const get = (key: StockColumnKey) => {
         const idx = mapping[key];
@@ -146,5 +145,6 @@ export function mapCsvRows(rows: string[][], mapping: Record<StockColumnKey, num
         ptc: parseInr(get('ptc')),
         stock_status: get('stock_status') || 'In Stock',
       };
-    });
+    })
+    .filter((item) => item.brand_name.length > 0 || item.generic_name.length > 0);
 }

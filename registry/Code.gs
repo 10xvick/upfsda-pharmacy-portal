@@ -1,8 +1,12 @@
 /**
- * Google Apps Script Web App for claiming unique pharmacy usernames.
+ * Hardened Google Apps Script Web App for claiming unique pharmacy usernames.
  * Attach this to the Admin's read-only Google Sheet.
- * On first call, it automatically renames the first tab to "Registry"
- * and writes the header row: username | sheetId | createdAt
+ *
+ * Security:
+ * - Verifies the caller's Google OAuth access token directly against Google Drive API
+ *   for the target sheetId (must be named "UPFSDA_Pharmacy_Portal", not trashed, and editable by caller).
+ * - Uses LockService so duplicate usernames cannot be claimed concurrently.
+ * - Admin's Registry Sheet remains read-only to the public.
  *
  * Deploy as: Web app
  *   - Execute as: Me
@@ -32,12 +36,20 @@ function doPost(e) {
       .replace(/^-+|-+$/g, '')
       .slice(0, 40);
     var sheetId = String(body.sheetId || '').trim();
+    var accessToken = String(body.accessToken || '').trim();
 
     if (!/^[a-z0-9][a-z0-9-]{2,39}$/.test(username)) {
       return jsonResponse({ ok: false, error: 'Use 3-40 letters, numbers, or hyphens.' });
     }
     if (!/^[a-zA-Z0-9-_]{15,}$/.test(sheetId)) {
       return jsonResponse({ ok: false, error: 'Invalid sheet identifier.' });
+    }
+    if (!accessToken) {
+      return jsonResponse({ ok: false, error: 'Sign in with Google to claim a pharmacy link.' });
+    }
+
+    if (!verifySheetOwnership(sheetId, accessToken)) {
+      return jsonResponse({ ok: false, error: 'Unauthorized: you can only register a link for your own pharmacy sheet.' });
     }
 
     var sheet = ensureRegistrySheet();
@@ -61,6 +73,27 @@ function doPost(e) {
   } finally {
     lock.releaseLock();
   }
+}
+
+function verifySheetOwnership(sheetId, accessToken) {
+  var url = 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(sheetId)
+    + '?fields=id,name,trashed,capabilities(canEdit)';
+  var res = UrlFetchApp.fetch(url, {
+    method: 'get',
+    headers: { Authorization: 'Bearer ' + accessToken },
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() !== 200) {
+    return false;
+  }
+  var file = JSON.parse(res.getContentText() || '{}');
+  return Boolean(
+    file.id === sheetId &&
+    file.name === 'UPFSDA_Pharmacy_Portal' &&
+    file.trashed === false &&
+    file.capabilities &&
+    file.capabilities.canEdit === true
+  );
 }
 
 function ensureRegistrySheet() {

@@ -335,7 +335,7 @@ export default function App() {
       return;
     }
     setBusy(true);
-    const result = await registerUsername(candidate, sheetId());
+    const result = await registerUsername(candidate, sheetId(), accessToken());
     setBusy(false);
     if (!result.ok) {
       setErrorMsg(result.message);

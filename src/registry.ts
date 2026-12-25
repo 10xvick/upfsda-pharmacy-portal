@@ -44,11 +44,15 @@ export async function lookupSheetIdByUsername(username: string, registrySheetId 
 export async function registerUsername(
   username: string,
   sheetId: string,
+  accessToken: string,
   webAppUrl = REGISTRY_WEBAPP_URL,
 ): Promise<{ ok: true; username: string } | { ok: false; message: string }> {
   const clean = normalizeUsername(username);
   if (!isValidUsername(clean)) {
     return { ok: false, message: 'Use 3–40 letters, numbers, or hyphens (e.g. sharma-medical).' };
+  }
+  if (!accessToken) {
+    return { ok: false, message: 'Please sign in with Google again before claiming a link.' };
   }
   if (!webAppUrl) {
     return { ok: false, message: 'Custom web addresses are not enabled yet.' };
@@ -58,7 +62,7 @@ export async function registerUsername(
     const res = await fetch(webAppUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ username: clean, sheetId }),
+      body: JSON.stringify({ username: clean, sheetId, accessToken }),
     });
     if (res.status === 429) {
       return { ok: false, message: 'Registration is busy right now. Please try again in a minute.' };

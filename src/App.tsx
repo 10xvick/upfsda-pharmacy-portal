@@ -30,6 +30,19 @@ type RoleView = 'client' | 'public' | 'qr' | 'admin';
 
 const CLIENT_ID_STORAGE_KEY = 'upfsda_google_client_id';
 const MAPPING_STORAGE_KEY = 'upfsda_csv_mapping_v1';
+const THEME_STORAGE_KEY = 'upfsda_theme';
+
+function getInitialTheme(): 'light' | 'dark' {
+  const attr = document.documentElement.getAttribute('data-theme');
+  if (attr === 'dark' || attr === 'light') return attr;
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'dark' || saved === 'light') return saved;
+  } catch {
+    // ignore
+  }
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
 
 const EMPTY_PHARMACY: PharmacyInfo = {
   pharmacy_name: '',
@@ -62,6 +75,7 @@ function formatDate(iso: string): string {
 
 export default function App() {
   const [role, setRole] = createSignal<RoleView>('client');
+  const [theme, setTheme] = createSignal<'light' | 'dark'>(getInitialTheme());
   const [clientId, setClientId] = createSignal(getInitialClientId());
   const [clientIdDraft, setClientIdDraft] = createSignal(getInitialClientId());
 
@@ -200,6 +214,20 @@ export default function App() {
       }
     }
   });
+
+  createEffect(() => {
+    const current = theme();
+    document.documentElement.setAttribute('data-theme', current);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, current);
+    } catch {
+      // ignore
+    }
+  });
+
+  function toggleTheme() {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }
 
   createEffect(() => {
     const url = publicPortalUrl();
@@ -450,20 +478,31 @@ export default function App() {
             <p>Zero-Backend Google Drive + Sheets (End-to-End)</p>
           </div>
         </div>
-        <nav class="tabs" aria-label="Role views">
-          <button class={`tab ${role() === 'client' ? 'active' : ''}`} onClick={() => setRole('client')}>
-            Client
+        <div class="header-actions">
+          <nav class="tabs" aria-label="Role views">
+            <button class={`tab ${role() === 'client' ? 'active' : ''}`} onClick={() => setRole('client')}>
+              Client
+            </button>
+            <button class={`tab ${role() === 'public' ? 'active' : ''}`} onClick={() => setRole('public')}>
+              Public
+            </button>
+            <button class={`tab ${role() === 'qr' ? 'active' : ''}`} onClick={() => setRole('qr')}>
+              QR Poster
+            </button>
+            <button class={`tab ${role() === 'admin' ? 'active' : ''}`} onClick={() => setRole('admin')}>
+              Admin
+            </button>
+          </nav>
+          <button
+            type="button"
+            class="btn theme-toggle"
+            aria-label={theme() === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            title={theme() === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            onClick={toggleTheme}
+          >
+            {theme() === 'dark' ? 'Light' : 'Dark'}
           </button>
-          <button class={`tab ${role() === 'public' ? 'active' : ''}`} onClick={() => setRole('public')}>
-            Public
-          </button>
-          <button class={`tab ${role() === 'qr' ? 'active' : ''}`} onClick={() => setRole('qr')}>
-            QR Poster
-          </button>
-          <button class={`tab ${role() === 'admin' ? 'active' : ''}`} onClick={() => setRole('admin')}>
-            Admin
-          </button>
-        </nav>
+        </div>
       </header>
 
       <Show when={errorMsg()}>

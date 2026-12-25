@@ -1,12 +1,22 @@
 /**
- * Optional Google Apps Script Web App for claiming unique pharmacy usernames.
- * Attach this to the Admin's read-only Google Sheet containing a tab named "Registry"
- * with headers: username | sheetId | createdAt
+ * Google Apps Script Web App for claiming unique pharmacy usernames.
+ * Attach this to the Admin's read-only Google Sheet.
+ * On first call, it automatically renames the first tab to "Registry"
+ * and writes the header row: username | sheetId | createdAt
  *
  * Deploy as: Web app
  *   - Execute as: Me
  *   - Who has access: Anyone
  */
+function doGet() {
+  var sheet = ensureRegistrySheet();
+  return jsonResponse({
+    ok: true,
+    service: 'upfsda-registry',
+    rows: Math.max(0, sheet.getLastRow() - 1),
+  });
+}
+
 function doPost(e) {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) {
@@ -30,11 +40,7 @@ function doPost(e) {
       return jsonResponse({ ok: false, error: 'Invalid sheet identifier.' });
     }
 
-    var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Registry');
-    if (!sheet) {
-      return jsonResponse({ ok: false, error: 'Registry tab missing.' });
-    }
-
+    var sheet = ensureRegistrySheet();
     var values = sheet.getDataRange().getValues();
     for (var i = 1; i < values.length; i++) {
       var existingUser = String(values[i][0] || '').toLowerCase().trim();
@@ -55,6 +61,18 @@ function doPost(e) {
   } finally {
     lock.releaseLock();
   }
+}
+
+function ensureRegistrySheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName('Registry') || ss.getSheets()[0];
+  if (sheet.getName() !== 'Registry') {
+    sheet.setName('Registry');
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(['username', 'sheetId', 'createdAt']);
+  }
+  return sheet;
 }
 
 function jsonResponse(obj) {

@@ -120,10 +120,11 @@ assert.equal(normalizeUsername('  Sharma Medical Store!  '), 'sharma-medical-sto
 assert.equal(isValidUsername('sharma-medical'), true);
 assert.equal(isValidUsername('ab'), false);
 
-// 11. Dynamic base URL QR link builder
+// 11. Dynamic base URL QR link builder (username-only, no raw sheetId bypass)
 assert.equal(
-  buildPublicPharmacyUrl({ sheetId: 'ABC123456789012345', baseUrl: 'https://mycustomdomain.in/rx/' }),
-  'https://mycustomdomain.in/rx/?id=ABC123456789012345',
+  buildPublicPharmacyUrl({ username: 'Sharma Medical', baseUrl: 'https://mycustomdomain.in/rx/' }),
+  'https://mycustomdomain.in/rx/?u=sharma-medical',
 );
+assert.equal(buildPublicPharmacyUrl({ username: '', baseUrl: 'https://mycustomdomain.in/rx/' }), '');
 
 console.log('ALL TESTS PASSED (11/11)');

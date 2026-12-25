@@ -41,6 +41,24 @@ export async function lookupSheetIdByUsername(username: string, registrySheetId 
   return null;
 }
 
+export async function lookupUsernameBySheetId(sheetId: string, registrySheetId = REGISTRY_SHEET_ID): Promise<string | null> {
+  const cleanId = sheetId.trim();
+  if (!cleanId || !registrySheetId) return null;
+
+  const url = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(registrySheetId)}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(REGISTRY_TAB)}`;
+  const res = await fetch(url);
+  if (!res.ok) return null;
+  const text = await res.text();
+  const payload = stripGvizJsonp(text);
+  const table = payload.table as { rows?: { c?: ({ v?: string | number | null } | null)[] }[] } | undefined;
+  for (const row of table?.rows ?? []) {
+    const u = String(row.c?.[0]?.v ?? '').toLowerCase().trim();
+    const id = String(row.c?.[1]?.v ?? '').trim();
+    if (id === cleanId && u) return u;
+  }
+  return null;
+}
+
 export async function registerUsername(
   username: string,
   sheetId: string,
@@ -77,11 +95,10 @@ export async function registerUsername(
   }
 }
 
-export function buildPublicPharmacyUrl(options: { username?: string; sheetId: string; baseUrl?: string }): string {
+export function buildPublicPharmacyUrl(options: { username?: string; baseUrl?: string }): string {
+  const cleanUser = normalizeUsername(options.username ?? '');
+  if (!cleanUser) return '';
   const base = options.baseUrl ?? `${window.location.origin}${window.location.pathname}`;
   const cleanBase = base.split('?')[0].split('#')[0];
-  if (options.username && REGISTRY_SHEET_ID) {
-    return `${cleanBase}?u=${encodeURIComponent(normalizeUsername(options.username))}`;
-  }
-  return `${cleanBase}?id=${encodeURIComponent(options.sheetId)}`;
+  return `${cleanBase}?u=${encodeURIComponent(cleanUser)}`;
 }

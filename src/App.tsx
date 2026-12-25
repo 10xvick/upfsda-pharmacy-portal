@@ -15,6 +15,7 @@ import {
   buildPublicPharmacyUrl,
   isValidUsername,
   lookupSheetIdByUsername,
+  lookupUsernameBySheetId,
   normalizeUsername,
   registerUsername,
   REGISTRY_SHEET_ID,
@@ -27,7 +28,7 @@ import {
   type StockColumnKey,
   type StockItem,
 } from './types';
-import { autoMapHeaders, extractSheetId, mapCsvRows } from './utils';
+import { autoMapHeaders, mapCsvRows } from './utils';
 
 type OwnerTab = 'profile' | 'stock' | 'qr';
 
@@ -136,12 +137,9 @@ export default function App() {
   const registryEnabled = Boolean(REGISTRY_SHEET_ID && REGISTRY_WEBAPP_URL);
 
   const shareUrl = createMemo(() => {
-    const id = sheetId();
-    if (!id) return '';
-    return buildPublicPharmacyUrl({
-      sheetId: id,
-      username: claimedUsername() || undefined,
-    });
+    const u = claimedUsername();
+    if (!u) return '';
+    return buildPublicPharmacyUrl({ username: u });
   });
 
   const filteredPublicStock = createMemo(() => {
@@ -203,7 +201,6 @@ export default function App() {
 
   onMount(async () => {
     const params = new URLSearchParams(window.location.search);
-    const idParam = params.get('id');
     const userParam = params.get('u');
 
     if (userParam && REGISTRY_SHEET_ID) {
@@ -212,7 +209,7 @@ export default function App() {
       try {
         const resolved = await lookupSheetIdByUsername(userParam);
         if (!resolved) {
-          setPublicError('Pharmacy not found. Please check the link or scan the counter QR code again.');
+          setPublicError('This pharmacy listing is unavailable or not active.');
           setPublicLoading(false);
           return;
         }
@@ -220,15 +217,6 @@ export default function App() {
       } catch {
         setPublicError('This page is busy right now. Please refresh in a few seconds.');
         setPublicLoading(false);
-      }
-      return;
-    }
-
-    if (idParam) {
-      const clean = extractSheetId(idParam);
-      if (clean) {
-        setMode('public');
-        await loadPublicById(clean);
       }
     }
   });
@@ -252,6 +240,22 @@ export default function App() {
         setInfo(data.info);
         setStock(data.stock);
         setDirty(false);
+        const existingUser = await lookupUsernameBySheetId(existing.id).catch(() => null);
+        if (existingUser) {
+          setClaimedUsername(existingUser);
+          try {
+            localStorage.setItem(USERNAME_STORAGE_KEY, existingUser);
+          } catch {
+            // ignore
+          }
+        } else {
+          setClaimedUsername('');
+          try {
+            localStorage.removeItem(USERNAME_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+        }
         setNotice('Welcome back. Your pharmacy listing is loaded.');
       } else {
         const initial: PharmacyInfo = { ...EMPTY_PHARMACY, last_updated: new Date().toISOString() };
@@ -1081,49 +1085,59 @@ export default function App() {
               </section>
             </Show>
 
-            <section class="card">
-              <div class="poster">
-                <div class="pill" style={{ 'margin-bottom': '8px' }}>Verified Price &amp; Stock List</div>
-                <h2>{info().pharmacy_name || 'Your Pharmacy'}</h2>
-                <p class="muted" style={{ margin: '0 0 4px' }}>
-                  License: <strong>{info().license_number || '—'}</strong>
-                </p>
-                <p class="muted" style={{ margin: 0 }}>
-                  {info().premises_address || ''}
-                </p>
-                <Show when={qrDataUrl()}>
-                  <img src={qrDataUrl()} alt="Pharmacy Counter QR Code" />
-                </Show>
-                <p style={{ margin: '0 0 8px', 'font-weight': 600, 'font-size': '14px' }}>
-                  Scan to view live medicine stock &amp; prices
-                </p>
-                <div class="poster-url">{shareUrl()}</div>
-              </div>
+            <Show when={shareUrl()}>
+              <section class="card">
+                <div class="poster">
+                  <div class="pill" style={{ 'margin-bottom': '8px' }}>Verified Price &amp; Stock List</div>
+                  <h2>{info().pharmacy_name || 'Your Pharmacy'}</h2>
+                  <p class="muted" style={{ margin: '0 0 4px' }}>
+                    License: <strong>{info().license_number || '—'}</strong>
+                  </p>
+                  <p class="muted" style={{ margin: 0 }}>
+                    {info().premises_address || ''}
+                  </p>
+                  <Show when={qrDataUrl()}>
+                    <img src={qrDataUrl()} alt="Pharmacy Counter QR Code" />
+                  </Show>
+                  <p style={{ margin: '0 0 8px', 'font-weight': 600, 'font-size': '14px' }}>
+                    Scan to view live medicine stock &amp; prices
+                  </p>
+                  <div class="poster-url">{shareUrl()}</div>
+                </div>
 
-              <div class="row-inline no-print" style={{ 'justify-content': 'center', 'margin-top': '18px' }}>
-                <button
-                  type="button"
-                  class="btn"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(shareUrl());
-                    setNotice('Copied public link.');
-                  }}
-                >
-                  Copy Link
-                </button>
-                <a class="btn" href={shareUrl()} target="_blank" rel="noreferrer">
-                  Open Live Page
-                </a>
-                <button type="button" class="btn primary" onClick={() => window.print()}>
-                  Print Poster
-                </button>
-                <Show when={qrDataUrl()}>
-                  <a class="btn" href={qrDataUrl()} download="pharmacy-qr-poster.png">
-                    Download PNG
+                <div class="row-inline no-print" style={{ 'justify-content': 'center', 'margin-top': '18px' }}>
+                  <button
+                    type="button"
+                    class="btn"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(shareUrl());
+                      setNotice('Copied public link.');
+                    }}
+                  >
+                    Copy Link
+                  </button>
+                  <a class="btn" href={shareUrl()} target="_blank" rel="noreferrer">
+                    Open Live Page
                   </a>
-                </Show>
-              </div>
-            </section>
+                  <button type="button" class="btn primary" onClick={() => window.print()}>
+                    Print Poster
+                  </button>
+                  <Show when={qrDataUrl()}>
+                    <a class="btn" href={qrDataUrl()} download="pharmacy-qr-poster.png">
+                      Download PNG
+                    </a>
+                  </Show>
+                </div>
+              </section>
+            </Show>
+
+            <Show when={!shareUrl()}>
+              <section class="card center-state">
+                <p class="muted" style={{ margin: 0 }}>
+                  Claim a custom pharmacy link above to generate your public URL and printable counter QR code.
+                </p>
+              </section>
+            </Show>
           </Show>
         </Show>
       </Show>

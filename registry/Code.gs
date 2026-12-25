@@ -2,16 +2,15 @@
  * Hardened Google Apps Script Web App for claiming unique pharmacy usernames.
  * Attach this to the Admin's read-only Google Sheet.
  *
- * Security:
- * - Verifies the caller's Google OAuth access token directly against Google Drive API
- *   for the target sheetId (must be named "UPFSDA_Pharmacy_Portal", not trashed, and editable by caller).
- * - Uses LockService so duplicate usernames cannot be claimed concurrently.
- * - Admin's Registry Sheet remains read-only to the public.
+ * Columns in "Registry" tab:
+ *   A: username | B: sheetId | C: createdAt | D: status (dropdown: active, overdue, suspended, reset)
  *
  * Deploy as: Web app
  *   - Execute as: Me
  *   - Who has access: Anyone
  */
+var STATUS_OPTIONS = ['active', 'overdue', 'suspended', 'reset'];
+
 function doGet() {
   var sheet = ensureRegistrySheet();
   return jsonResponse({
@@ -19,6 +18,30 @@ function doGet() {
     service: 'upfsda-registry',
     rows: Math.max(0, sheet.getLastRow() - 1),
   });
+}
+
+function setupDropdowns() {
+  var sheet = ensureRegistrySheet();
+  var maxRows = Math.max(sheet.getMaxRows(), 1000);
+  var rule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(STATUS_OPTIONS, true)
+    .setAllowInvalid(false)
+    .build();
+  sheet.getRange(2, 4, maxRows - 1, 1).setDataValidation(rule);
+
+  var lastRow = sheet.getLastRow();
+  if (lastRow >= 2) {
+    var statusRange = sheet.getRange(2, 4, lastRow - 1, 1);
+    var values = statusRange.getValues();
+    var updated = false;
+    for (var i = 0; i < values.length; i++) {
+      if (!String(values[i][0] || '').trim()) {
+        values[i][0] = 'active';
+        updated = true;
+      }
+    }
+    if (updated) statusRange.setValues(values);
+  }
 }
 
 function doPost(e) {
@@ -57,17 +80,20 @@ function doPost(e) {
     for (var i = 1; i < values.length; i++) {
       var existingUser = String(values[i][0] || '').toLowerCase().trim();
       var existingSheet = String(values[i][1] || '').trim();
+      var existingStatus = String(values[i][3] || 'active').toLowerCase().trim() || 'active';
+
       if (existingUser === username && existingSheet !== sheetId) {
         return jsonResponse({ ok: false, error: 'That name is already taken. Try another one.' });
       }
       if (existingSheet === sheetId) {
-        sheet.getRange(i + 1, 1, 1, 3).setValues([[username, sheetId, new Date().toISOString()]]);
-        return jsonResponse({ ok: true, username: username });
+        // Preserve admin-controlled status so owners cannot reset overdue/suspended themselves
+        sheet.getRange(i + 1, 1, 1, 4).setValues([[username, sheetId, new Date().toISOString(), existingStatus]]);
+        return jsonResponse({ ok: true, username: username, status: existingStatus });
       }
     }
 
-    sheet.appendRow([username, sheetId, new Date().toISOString()]);
-    return jsonResponse({ ok: true, username: username });
+    sheet.appendRow([username, sheetId, new Date().toISOString(), 'active']);
+    return jsonResponse({ ok: true, username: username, status: 'active' });
   } catch (err) {
     return jsonResponse({ ok: false, error: 'Please try again later.' });
   } finally {
@@ -103,7 +129,9 @@ function ensureRegistrySheet() {
     sheet.setName('Registry');
   }
   if (sheet.getLastRow() === 0) {
-    sheet.appendRow(['username', 'sheetId', 'createdAt']);
+    sheet.appendRow(['username', 'sheetId', 'createdAt', 'status']);
+  } else if (String(sheet.getRange(1, 4).getValue() || '').trim() !== 'status') {
+    sheet.getRange(1, 4).setValue('status');
   }
   return sheet;
 }

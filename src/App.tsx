@@ -15,6 +15,7 @@ import {
   SPREADSHEET_TITLE,
   STOCK_TAB,
 } from './googleApi';
+import { detectHeaderRow, parseSpreadsheetFile, runBillImageOcr } from './importers';
 import { compressPhotoToDataUrl } from './photo';
 import { fetchPublicSheetData } from './sheets';
 import {
@@ -102,7 +103,7 @@ export default function App() {
     stock_status: 'In Stock',
   });
 
-  // CSV importer state
+  // Spreadsheet & OCR bill importer state
   const [csvHeaders, setCsvHeaders] = createSignal<string[]>([]);
   const [csvRows, setCsvRows] = createSignal<string[][]>([]);
   const [csvMapping, setCsvMapping] = createSignal<Record<StockColumnKey, number>>({
@@ -113,6 +114,9 @@ export default function App() {
     ptc: -1,
     stock_status: -1,
   });
+  const [ocrProgress, setOcrProgress] = createSignal<number | null>(null);
+  const [ocrRawText, setOcrRawText] = createSignal('');
+  const [ocrReviewItems, setOcrReviewItems] = createSignal<StockItem[]>([]);
 
   // QR poster
   const [qrDataUrl, setQrDataUrl] = createSignal('');
@@ -371,41 +375,96 @@ export default function App() {
     setDirty(true);
   }
 
-  function parseCsvFile(e: Event) {
+  function applyHeadersAndRows(headers: string[], rows: string[][], sourceLabel: string) {
+    const auto = autoMapHeaders(headers);
+    try {
+      const saved = localStorage.getItem(MAPPING_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as Record<string, string>;
+        (Object.keys(auto) as StockColumnKey[]).forEach((field) => {
+          if (auto[field] === -1 && parsed[field]) {
+            const idx = headers.indexOf(parsed[field]);
+            if (idx !== -1) auto[field] = idx;
+          }
+        });
+      }
+    } catch {
+      // ignore
+    }
+    setCsvHeaders(headers);
+    setCsvRows(rows);
+    setCsvMapping(auto);
+    setStatusMsg(`Loaded ${sourceLabel}: ${headers.length} columns, ${rows.length} rows. Verify mapping below.`);
+  }
+
+  async function handleUniversalBillUpload(e: Event) {
     const input = e.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
     clearMessages();
-    void file.text().then((text) => {
-      const result = Papa.parse<string[]>(text, { skipEmptyLines: true });
-      if (result.data.length < 2) {
-        setErrorMsg('CSV needs a header row and at least one data row.');
-        return;
-      }
-      const headers = result.data[0].map((h) => h.trim());
-      const rows = result.data.slice(1);
-      const auto = autoMapHeaders(headers);
+    setOcrRawText('');
+    setOcrReviewItems([]);
 
-      try {
-        const saved = localStorage.getItem(MAPPING_STORAGE_KEY);
-        if (saved) {
-          const parsed = JSON.parse(saved) as Record<string, string>;
-          (Object.keys(auto) as StockColumnKey[]).forEach((field) => {
-            if (auto[field] === -1 && parsed[field]) {
-              const idx = headers.indexOf(parsed[field]);
-              if (idx !== -1) auto[field] = idx;
-            }
-          });
+    const lower = file.name.toLowerCase();
+    const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp)$/.test(lower);
+    const isSpreadsheet = /\.(xlsx|xls|ods|tsv)$/.test(lower);
+
+    try {
+      if (isImage) {
+        setBusy(true);
+        setOcrProgress(0);
+        const { rawText, items } = await runBillImageOcr(file, (pct) => setOcrProgress(pct));
+        setOcrRawText(rawText);
+        setOcrReviewItems(items);
+        setOcrProgress(null);
+        setStatusMsg(
+          items.length
+            ? `OCR extracted ${items.length} candidate rows. Verify PTR/PTC carefully before staging.`
+            : 'OCR finished, but no clean price lines were auto-detected. Check raw text below.',
+        );
+      } else if (isSpreadsheet) {
+        setBusy(true);
+        const parsed = await parseSpreadsheetFile(file);
+        applyHeadersAndRows(parsed.headers, parsed.rows, parsed.label);
+      } else {
+        const text = await file.text();
+        const result = Papa.parse<string[]>(text, { skipEmptyLines: true });
+        if (result.data.length < 2) {
+          setErrorMsg('File needs a header row and at least one data row.');
+          return;
         }
-      } catch {
-        // ignore
+        const cleaned = result.data.map((r) => r.map((c) => String(c ?? '').trim()));
+        const headerIdx = detectHeaderRow(cleaned);
+        applyHeadersAndRows(
+          cleaned[headerIdx],
+          cleaned.slice(headerIdx + 1),
+          `${file.name} (header row ${headerIdx + 1})`,
+        );
       }
+    } catch (err) {
+      setOcrProgress(null);
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to parse uploaded file.');
+    } finally {
+      setBusy(false);
+      input.value = '';
+    }
+  }
 
-      setCsvHeaders(headers);
-      setCsvRows(rows);
-      setCsvMapping(auto);
-      setStatusMsg(`Detected ${headers.length} columns and ${rows.length} rows.`);
-    });
+  function updateOcrItem<K extends keyof StockItem>(index: number, key: K, value: StockItem[K]) {
+    setOcrReviewItems((prev) => prev.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
+  }
+
+  function stageOcrItems() {
+    const items = ocrReviewItems().filter((r) => r.brand_name.trim().length > 0);
+    if (!items.length) {
+      setErrorMsg('No OCR rows to stage.');
+      return;
+    }
+    setStock((prev) => [...items, ...prev]);
+    setDirty(true);
+    setOcrReviewItems([]);
+    setOcrRawText('');
+    setStatusMsg(`Staged ${items.length} OCR rows. Click "Save to Google Sheet" to persist.`);
   }
 
   function applyCsvImport() {
@@ -629,11 +688,124 @@ export default function App() {
             </section>
 
             <section class="card">
-              <h3 style={{ margin: '0 0 8px' }}>CSV Bulk Import ({STOCK_TAB})</h3>
+              <h3 style={{ margin: '0 0 8px' }}>Universal Bill / Inventory Importer ({STOCK_TAB})</h3>
               <p class="muted" style={{ margin: '0 0 10px' }}>
-                Upload any pharmacy billing CSV. Columns auto-match and your mapping is saved locally.
+                Accepts <strong>Excel</strong> (<code>.xlsx</code>, <code>.xls</code>, <code>.ods</code>),{' '}
+                <strong>CSV / TSV</strong> (Marg, Vyapar, Busy, Tally, GoFrugal), and{' '}
+                <strong>Bill Images</strong> (<code>.jpg</code>, <code>.png</code>, <code>.webp</code> via local in-browser OCR).
               </p>
-              <input type="file" accept=".csv,text/csv" onChange={parseCsvFile} />
+              <input
+                type="file"
+                accept=".csv,.tsv,.xlsx,.xls,.ods,text/csv,text/tab-separated-values,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,image/*"
+                disabled={busy()}
+                onChange={(e) => void handleUniversalBillUpload(e)}
+              />
+
+              <Show when={ocrProgress() !== null}>
+                <div class="banner warn" style={{ 'margin-top': '12px' }}>
+                  Running local OCR on bill image… {ocrProgress()}% (first run downloads ~15 MB English model).
+                </div>
+              </Show>
+
+              <Show when={ocrReviewItems().length > 0}>
+                <div class="banner warn" style={{ 'margin-top': '12px' }}>
+                  <strong>Verify OCR numbers before saving:</strong> Local browser OCR can misread faded or skewed
+                  pharmacy bills. Check brand, PTR, PTC, and stock below.
+                </div>
+                <div class="table-wrap" style={{ 'margin-bottom': '12px' }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Brand</th>
+                        <th>Generic / Salt</th>
+                        <th>Manufacturer</th>
+                        <th>PTR</th>
+                        <th>PTC</th>
+                        <th>Stock</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={ocrReviewItems()}>
+                        {(item, i) => (
+                          <tr>
+                            <td>
+                              <input
+                                type="text"
+                                value={item.brand_name}
+                                onInput={(e) => updateOcrItem(i(), 'brand_name', e.currentTarget.value)}
+                              />
+                            </td>
+                            <td>
+                              <input
+                                type="text"
+                                value={item.generic_name}
+                                onInput={(e) => updateOcrItem(i(), 'generic_name', e.currentTarget.value)}
+                              />
+                            </td>
+                            <td>
+                              <input
+                                type="text"
+                                value={item.manufacturer_name}
+                                onInput={(e) => updateOcrItem(i(), 'manufacturer_name', e.currentTarget.value)}
+                              />
+                            </td>
+                            <td>
+                              <input
+                                type="number"
+                                step="0.01"
+                                style={{ width: '90px' }}
+                                value={item.ptr}
+                                onInput={(e) => updateOcrItem(i(), 'ptr', parseFloat(e.currentTarget.value) || 0)}
+                              />
+                            </td>
+                            <td>
+                              <input
+                                type="number"
+                                step="0.01"
+                                style={{ width: '90px' }}
+                                value={item.ptc}
+                                onInput={(e) => updateOcrItem(i(), 'ptc', parseFloat(e.currentTarget.value) || 0)}
+                              />
+                            </td>
+                            <td>
+                              <input
+                                type="text"
+                                style={{ width: '130px' }}
+                                value={item.stock_status}
+                                onInput={(e) => updateOcrItem(i(), 'stock_status', e.currentTarget.value)}
+                              />
+                            </td>
+                          </tr>
+                        )}
+                      </For>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="row-inline">
+                  <button type="button" class="btn primary" onClick={stageOcrItems}>
+                    Stage {ocrReviewItems().length} Verified OCR Rows
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
+                    onClick={() => {
+                      setOcrReviewItems([]);
+                      setOcrRawText('');
+                    }}
+                  >
+                    Discard
+                  </button>
+                </div>
+              </Show>
+
+              <Show when={ocrRawText()}>
+                <details style={{ 'margin-top': '10px' }}>
+                  <summary class="muted" style={{ cursor: 'pointer' }}>View raw OCR text</summary>
+                  <pre class="poster-url" style={{ 'white-space': 'pre-wrap', 'text-align': 'left', 'margin-top': '6px' }}>
+                    {ocrRawText()}
+                  </pre>
+                </details>
+              </Show>
 
               <Show when={csvHeaders().length > 0}>
                 <div class="form-grid" style={{ margin: '12px 0' }}>

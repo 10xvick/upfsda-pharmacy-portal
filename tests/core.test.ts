@@ -9,6 +9,7 @@ import {
   SPREADSHEET_TITLE,
   STOCK_TAB,
 } from '../src/googleApi.ts';
+import { detectHeaderRow, parseOcrBillLines } from '../src/importers.ts';
 import {
   autoMapHeaders,
   extractSheetId,
@@ -89,4 +90,28 @@ assert.equal(roundTripStock[0].brand_name, 'Pantocid');
 assert.equal(roundTripStock[0].ptr, 1245.5);
 assert.equal(roundTripStock[0].ptc, 155);
 
-console.log('ALL TESTS PASSED (7/7)');
+// 8. Auto-detect ERP header row skipping report banner lines
+const erpRows = [
+  ['JEEVAN JYOTI MEDICAL STORE'],
+  ['Stock Summary Report - Dec 2026'],
+  [''],
+  ['Company', 'Item Name', 'Salt', 'P.Rate', 'MRP', 'Closing Qty'],
+  ['Cipla', 'Augmentin 625', 'Amoxycillin', '168.00', '223.50', '48'],
+];
+assert.equal(detectHeaderRow(erpRows), 3);
+
+// 9. Best-effort OCR bill line parsing
+const ocrText = `
+TAX INVOICE
+Bill No: 12345
+Pantocid 40mg Tab 98.50 155.00
+Dolo 650 Strip 22.40 33.80
+Grand Total 188.80
+`;
+const ocrItems = parseOcrBillLines(ocrText);
+assert.equal(ocrItems.length, 2);
+assert.equal(ocrItems[0].ptr, 98.5);
+assert.equal(ocrItems[0].ptc, 155);
+assert.equal(ocrItems[1].ptc, 33.8);
+
+console.log('ALL TESTS PASSED (9/9)');

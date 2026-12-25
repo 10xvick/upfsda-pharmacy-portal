@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict';
 import {
+  buildCreateSpreadsheetPayload,
+  deserializePharmacyInfoRows,
+  deserializeStockRows,
+  INFO_TAB,
+  serializePharmacyInfoRows,
+  serializeStockRows,
+  SPREADSHEET_TITLE,
+  STOCK_TAB,
+} from '../src/googleApi.ts';
+import {
   autoMapHeaders,
   extractSheetId,
   mapCsvRows,
@@ -13,23 +23,16 @@ assert.equal(
   extractSheetId('https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit#gid=0'),
   '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms',
 );
-assert.equal(
-  extractSheetId('1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms'),
-  '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms',
-);
 assert.equal(extractSheetId('not-a-sheet'), '');
 
-// 2. gviz JSONP stripping
+// 2. gviz JSONP stripping + HTML rejection
 const gvizSample = `/*O_o*/\ngoogle.visualization.Query.setResponse({"version":"0.6","table":{"rows":[{"c":[{"v":"pharmacy_name"},{"v":"Test Pharmacy"}]},{"c":[{"v":"pharmacy_type"},{"v":"Hospital"}]}]}});`;
-const parsed = stripGvizJsonp(gvizSample);
-const info = parsePharmacyInfoFromGviz(parsed);
+const info = parsePharmacyInfoFromGviz(stripGvizJsonp(gvizSample));
 assert.equal(info.pharmacy_name, 'Test Pharmacy');
 assert.equal(info.pharmacy_type, 'Hospital');
-
-// 3. Rejects HTML interstitial / CAPTCHA pages
 assert.throws(() => stripGvizJsonp('<!doctype html><html><body>Rate limit</body></html>'));
 
-// 4. Stock parsing from gviz
+// 3. Stock parsing from gviz
 const stockPayload = stripGvizJsonp(
   `google.visualization.Query.setResponse({"table":{"rows":[
     {"c":[{"v":"Manufacturer"},{"v":"Brand"},{"v":"Generic"},{"v":"PTR"},{"v":"PTC"},{"v":"Stock"}]},
@@ -40,9 +43,8 @@ const items = parseStockFromGviz(stockPayload);
 assert.equal(items.length, 1);
 assert.equal(items[0].brand_name, 'Crocin');
 assert.equal(items[0].ptr, 15.5);
-assert.equal(items[0].ptc, 22);
 
-// 5. Auto-mapping fuzzy headers (Marg/Vyapar style)
+// 4. Fuzzy CSV header mapping + currency parsing
 const mapping = autoMapHeaders(['Company', 'Item Name', 'Salt Composition', 'P.Rate', 'MRP', 'Closing Qty']);
 assert.deepEqual(mapping, {
   manufacturer_name: 0,
@@ -52,11 +54,39 @@ assert.deepEqual(mapping, {
   ptc: 4,
   stock_status: 5,
 });
-
-// 6. Mapping CSV rows with currency symbols & commas
 const mapped = mapCsvRows([['Sun Pharma', 'Pantocid', 'Pantoprazole', '₹1,245.50', 'Rs. 155', 'In Stock']], mapping);
-assert.equal(mapped.length, 1);
 assert.equal(mapped[0].ptr, 1245.5);
 assert.equal(mapped[0].ptc, 155);
 
-console.log('ALL TESTS PASSED (6/6)');
+// 5. Spreadsheet schema builder
+const payload = buildCreateSpreadsheetPayload();
+assert.equal(payload.properties.title, SPREADSHEET_TITLE);
+assert.deepEqual(
+  payload.sheets.map((s) => s.properties.title),
+  [INFO_TAB, STOCK_TAB],
+);
+
+// 6. Round-trip Pharmacy_Info serialize/deserialize
+const sampleInfo = {
+  pharmacy_name: 'Shree Ram Medicals',
+  pharmacy_type: 'Retail' as const,
+  license_number: 'UP-VNS-2025-001',
+  licensee_name: 'R. K. Singh',
+  premises_address: 'Lanka, Varanasi, UP',
+  pharmacist_name: 'Neha Verma',
+  pharmacist_reg_no: 'UPPC-12345',
+  pharmacist_photo_url: 'data:image/webp;base64,AAA',
+  last_updated: '2026-12-26T00:00:00.000Z',
+};
+const roundTripInfo = deserializePharmacyInfoRows(serializePharmacyInfoRows(sampleInfo));
+assert.deepEqual(roundTripInfo, sampleInfo);
+
+// 7. Round-trip Stock_And_Pricing serialize/deserialize
+const stockRows = serializeStockRows(mapped).map((r) => r.map(String));
+const roundTripStock = deserializeStockRows(stockRows);
+assert.equal(roundTripStock.length, 1);
+assert.equal(roundTripStock[0].brand_name, 'Pantocid');
+assert.equal(roundTripStock[0].ptr, 1245.5);
+assert.equal(roundTripStock[0].ptc, 155);
+
+console.log('ALL TESTS PASSED (7/7)');

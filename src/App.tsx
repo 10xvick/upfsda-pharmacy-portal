@@ -1,7 +1,20 @@
 import { createEffect, createMemo, createSignal, For, onMount, Show } from 'solid-js';
 import Papa from 'papaparse';
 import QRCode from 'qrcode';
-import { DEMO_PHARMACY, DEMO_STOCK, SAMPLE_CSV } from './data/demo';
+import {
+  checkPublicSharingStatus,
+  createPortalSpreadsheet,
+  DRIVE_FILE_SCOPE,
+  findPortalSpreadsheet,
+  INFO_TAB,
+  isGisLoaded,
+  loadPortalDataAuthenticated,
+  requestGoogleAccessToken,
+  savePortalData,
+  setPublicReaderPermission,
+  SPREADSHEET_TITLE,
+  STOCK_TAB,
+} from './googleApi';
 import { compressPhotoToDataUrl } from './photo';
 import { fetchPublicSheetData } from './sheets';
 import {
@@ -13,33 +26,71 @@ import {
 } from './types';
 import { autoMapHeaders, extractSheetId, mapCsvRows } from './utils';
 
-type Tab = 'viewer' | 'owner' | 'qr';
+type RoleView = 'client' | 'public' | 'qr' | 'admin';
+
+const CLIENT_ID_STORAGE_KEY = 'upfsda_google_client_id';
 const MAPPING_STORAGE_KEY = 'upfsda_csv_mapping_v1';
 
+const EMPTY_PHARMACY: PharmacyInfo = {
+  pharmacy_name: '',
+  pharmacy_type: 'Hospital',
+  license_number: '',
+  licensee_name: '',
+  premises_address: '',
+  pharmacist_name: '',
+  pharmacist_reg_no: '',
+  pharmacist_photo_url: '',
+  last_updated: '',
+};
+
+function getInitialClientId(): string {
+  const fromEnv = (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined) ?? '';
+  if (fromEnv.trim()) return fromEnv.trim();
+  try {
+    return localStorage.getItem(CLIENT_ID_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
 function formatDate(iso: string): string {
-  if (!iso) return 'Not recorded';
+  if (!iso) return 'Not saved yet';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 export default function App() {
-  const [tab, setTab] = createSignal<Tab>('viewer');
+  const [role, setRole] = createSignal<RoleView>('client');
+  const [clientId, setClientId] = createSignal(getInitialClientId());
+  const [clientIdDraft, setClientIdDraft] = createSignal(getInitialClientId());
+
+  // OAuth session state
+  const [accessToken, setAccessToken] = createSignal('');
+  const [tokenExpiresAt, setTokenExpiresAt] = createSignal(0);
   const [sheetId, setSheetId] = createSignal('');
-  const [sheetInput, setSheetInput] = createSignal('');
-  const [sourceMode, setSourceMode] = createSignal<'demo' | 'live'>('demo');
-  const [loading, setLoading] = createSignal(false);
+  const [dirty, setDirty] = createSignal(false);
+  const [isPublicShared, setIsPublicShared] = createSignal<boolean | null>(null);
+
+  // Public viewer state (reads strictly via gviz/tq, zero auth)
+  const [publicSheetInput, setPublicSheetInput] = createSignal('');
+  const [publicSheetId, setPublicSheetId] = createSignal('');
+  const [publicInfo, setPublicInfo] = createSignal<PharmacyInfo | null>(null);
+  const [publicStock, setPublicStock] = createSignal<StockItem[]>([]);
+  const [publicFromCache, setPublicFromCache] = createSignal(false);
+  const [publicSearch, setPublicSearch] = createSignal('');
+  const [publicFilter, setPublicFilter] = createSignal<'all' | 'in' | 'out'>('all');
+
+  // Client editor state (synced with real Google Sheet via Sheets API)
+  const [info, setInfo] = createSignal<PharmacyInfo>({ ...EMPTY_PHARMACY });
+  const [stock, setStock] = createSignal<StockItem[]>([]);
+
+  // Feedback
+  const [busy, setBusy] = createSignal(false);
   const [statusMsg, setStatusMsg] = createSignal('');
   const [errorMsg, setErrorMsg] = createSignal('');
 
-  const [info, setInfo] = createSignal<PharmacyInfo>({ ...DEMO_PHARMACY });
-  const [stock, setStock] = createSignal<StockItem[]>(DEMO_STOCK.map((x) => ({ ...x })));
-
-  // Public viewer filters
-  const [search, setSearch] = createSignal('');
-  const [stockFilter, setStockFilter] = createSignal<'all' | 'in' | 'out'>('all');
-
-  // Owner add-row form
+  // Add row form
   const [newRow, setNewRow] = createSignal<StockItem>({
     manufacturer_name: '',
     brand_name: '',
@@ -64,18 +115,23 @@ export default function App() {
   // QR poster
   const [qrDataUrl, setQrDataUrl] = createSignal('');
 
-  const portalUrl = createMemo(() => {
+  const origin = () => window.location.origin;
+  const activeShareSheetId = createMemo(() => sheetId() || publicSheetId());
+  const publicPortalUrl = createMemo(() => {
     const base = window.location.href.split('?')[0].split('#')[0];
-    return sheetId() ? `${base}?id=${encodeURIComponent(sheetId())}` : base;
+    const id = activeShareSheetId();
+    return id ? `${base}?id=${encodeURIComponent(id)}` : base;
   });
 
-  const filteredStock = createMemo(() => {
-    const q = search().trim().toLowerCase();
-    const filter = stockFilter();
-    return stock().filter((item) => {
+  const isSignedIn = createMemo(() => Boolean(accessToken()) && Date.now() < tokenExpiresAt());
+
+  const filteredPublicStock = createMemo(() => {
+    const q = publicSearch().trim().toLowerCase();
+    const f = publicFilter();
+    return publicStock().filter((item) => {
       const isOut = item.stock_status.toLowerCase().includes('out');
-      if (filter === 'in' && isOut) return false;
-      if (filter === 'out' && !isOut) return false;
+      if (f === 'in' && isOut) return false;
+      if (f === 'out' && !isOut) return false;
       if (!q) return true;
       return (
         item.brand_name.toLowerCase().includes(q) ||
@@ -86,23 +142,49 @@ export default function App() {
     });
   });
 
-  async function loadSheet(id: string) {
-    setLoading(true);
-    setErrorMsg('');
+  function clearMessages() {
     setStatusMsg('');
+    setErrorMsg('');
+  }
+
+  function persistClientId() {
+    const trimmed = clientIdDraft().trim();
+    setClientId(trimmed);
     try {
+      if (trimmed) localStorage.setItem(CLIENT_ID_STORAGE_KEY, trimmed);
+      else localStorage.removeItem(CLIENT_ID_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    setErrorMsg('');
+    setStatusMsg(trimmed ? 'Saved Google OAuth Client ID.' : 'Cleared Google OAuth Client ID.');
+  }
+
+  async function loadPublicById(id: string, bypassCache = false) {
+    setBusy(true);
+    clearMessages();
+    try {
+      if (bypassCache) {
+        try {
+          sessionStorage.removeItem(`upfsda_sheet_${id}`);
+        } catch {
+          // ignore
+        }
+      }
       const res = await fetchPublicSheetData(id);
-      setInfo(res.info);
-      setStock(res.stock);
-      setSheetId(id);
-      setSourceMode('live');
+      setPublicSheetId(id);
+      setPublicInfo(res.info);
+      setPublicStock(res.stock);
+      setPublicFromCache(res.fromCache);
       setStatusMsg(
-        `Loaded live sheet (${res.stock.length} items)${res.fromCache ? ' from 60s session cache' : ''}.`,
+        `Public gviz/tq read succeeded (${res.stock.length} items${res.fromCache ? ', served from 60s cache' : ', live'}).`,
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load public Google Sheet.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to fetch public Google Sheet.');
+      setPublicInfo(null);
+      setPublicStock([]);
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   }
 
@@ -112,31 +194,150 @@ export default function App() {
     if (idParam) {
       const clean = extractSheetId(idParam);
       if (clean) {
-        setSheetInput(clean);
-        void loadSheet(clean);
+        setPublicSheetInput(clean);
+        setRole('public');
+        void loadPublicById(clean);
       }
     }
   });
 
   createEffect(() => {
-    const url = portalUrl();
+    const url = publicPortalUrl();
+    if (!url) return;
     void QRCode.toDataURL(url, { width: 440, margin: 2, errorCorrectionLevel: 'M' }).then(setQrDataUrl);
   });
 
+  async function signInWithGoogle() {
+    clearMessages();
+    if (!clientId()) {
+      setErrorMsg('Configure your Google OAuth 2.0 Web Client ID in the Admin tab first.');
+      setRole('admin');
+      return;
+    }
+    setBusy(true);
+    try {
+      const { accessToken: token, expiresAt } = await requestGoogleAccessToken(clientId(), 'select_account');
+      setAccessToken(token);
+      setTokenExpiresAt(expiresAt);
+
+      const existing = await findPortalSpreadsheet(token);
+      if (existing) {
+        setSheetId(existing.id);
+        setPublicSheetInput(existing.id);
+        const data = await loadPortalDataAuthenticated(token, existing.id);
+        setInfo(data.info);
+        setStock(data.stock);
+        setDirty(false);
+        const shared = await checkPublicSharingStatus(token, existing.id).catch(() => null);
+        setIsPublicShared(shared);
+        setStatusMsg(`Signed in. Found existing sheet "${existing.name}" (${data.stock.length} items).`);
+      } else {
+        setSheetId('');
+        setIsPublicShared(null);
+        setStatusMsg(`Signed in. No "${SPREADSHEET_TITLE}" sheet found yet — click "Create My Portal Sheet".`);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function signOut() {
+    const token = accessToken();
+    if (token && window.google?.accounts?.oauth2?.revoke) {
+      window.google.accounts.oauth2.revoke(token, () => {});
+    }
+    setAccessToken('');
+    setTokenExpiresAt(0);
+    setSheetId('');
+    setDirty(false);
+    setIsPublicShared(null);
+    clearMessages();
+    setStatusMsg('Signed out.');
+  }
+
+  async function initializeNewSheet() {
+    clearMessages();
+    const token = accessToken();
+    if (!token) {
+      setErrorMsg('Sign in with Google first.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const initialInfo: PharmacyInfo = {
+        ...info(),
+        pharmacy_name: info().pharmacy_name || 'New UP Pharmacy',
+        last_updated: new Date().toISOString(),
+      };
+      const newId = await createPortalSpreadsheet(token, initialInfo, stock());
+      setSheetId(newId);
+      setPublicSheetInput(newId);
+      setInfo(initialInfo);
+      setDirty(false);
+      setIsPublicShared(true);
+      setStatusMsg(`Created "${SPREADSHEET_TITLE}" (${newId}) and set sharing to Anyone with the link: Viewer.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to create Google Sheet.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveChangesToSheet() {
+    clearMessages();
+    const token = accessToken();
+    const id = sheetId();
+    if (!token || !id) {
+      setErrorMsg('Sign in and initialize your portal sheet before saving.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const updatedInfo: PharmacyInfo = { ...info(), last_updated: new Date().toISOString() };
+      await savePortalData(token, id, updatedInfo, stock());
+      setInfo(updatedInfo);
+      setDirty(false);
+      setStatusMsg(`Saved profile + ${stock().length} stock rows to Google Sheet.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save to Google Sheet.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function repairPublicSharing() {
+    clearMessages();
+    const token = accessToken();
+    const id = sheetId();
+    if (!token || !id) return;
+    setBusy(true);
+    try {
+      await setPublicReaderPermission(token, id);
+      setIsPublicShared(true);
+      setStatusMsg('Applied "Anyone with the link: Viewer" permission.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update sharing permissions.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function updateInfo<K extends keyof PharmacyInfo>(key: K, value: PharmacyInfo[K]) {
-    setInfo((prev) => ({ ...prev, [key]: value, last_updated: new Date().toISOString() }));
+    setInfo((prev) => ({ ...prev, [key]: value }));
+    setDirty(true);
   }
 
   async function handlePhotoUpload(e: Event) {
     const input = e.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    clearMessages();
     try {
       const dataUrl = await compressPhotoToDataUrl(file, MAX_DATA_URL_LENGTH);
       updateInfo('pharmacist_photo_url', dataUrl);
-      setStatusMsg(`Photo compressed to ${dataUrl.length.toLocaleString()} chars (fits Google Sheet 50k cell limit).`);
+      setStatusMsg(`Compressed photo to ${dataUrl.length.toLocaleString()} chars (≤ 50k cell limit). Click Save.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Photo compression failed.');
     }
@@ -150,7 +351,7 @@ export default function App() {
       return;
     }
     setStock((prev) => [{ ...row }, ...prev]);
-    updateInfo('last_updated', new Date().toISOString());
+    setDirty(true);
     setNewRow({
       manufacturer_name: '',
       brand_name: '',
@@ -160,52 +361,49 @@ export default function App() {
       stock_status: 'In Stock',
     });
     setErrorMsg('');
-    setStatusMsg(`Added "${row.brand_name}".`);
+    setStatusMsg(`Added "${row.brand_name}" locally. Click "Save to Google Sheet" to persist.`);
   }
 
   function removeRow(index: number) {
     setStock((prev) => prev.filter((_, i) => i !== index));
-    updateInfo('last_updated', new Date().toISOString());
+    setDirty(true);
   }
 
-  function parseCsvText(text: string) {
-    setErrorMsg('');
-    const result = Papa.parse<string[]>(text, { skipEmptyLines: true });
-    if (result.data.length < 2) {
-      setErrorMsg('CSV needs a header row and at least one data row.');
-      return;
-    }
-    const headers = result.data[0].map((h) => h.trim());
-    const rows = result.data.slice(1);
-    const auto = autoMapHeaders(headers);
-
-    // Apply saved mapping if matching header count and previously saved
-    try {
-      const saved = localStorage.getItem(MAPPING_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved) as Record<string, string>;
-        (Object.keys(auto) as StockColumnKey[]).forEach((field) => {
-          if (auto[field] === -1 && parsed[field]) {
-            const idx = headers.indexOf(parsed[field]);
-            if (idx !== -1) auto[field] = idx;
-          }
-        });
-      }
-    } catch {
-      // Ignore storage errors
-    }
-
-    setCsvHeaders(headers);
-    setCsvRows(rows);
-    setCsvMapping(auto);
-    setStatusMsg(`Detected ${headers.length} columns and ${rows.length} rows. Verify mapping below.`);
-  }
-
-  function handleCsvFile(e: Event) {
+  function parseCsvFile(e: Event) {
     const input = e.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
-    void file.text().then(parseCsvText);
+    clearMessages();
+    void file.text().then((text) => {
+      const result = Papa.parse<string[]>(text, { skipEmptyLines: true });
+      if (result.data.length < 2) {
+        setErrorMsg('CSV needs a header row and at least one data row.');
+        return;
+      }
+      const headers = result.data[0].map((h) => h.trim());
+      const rows = result.data.slice(1);
+      const auto = autoMapHeaders(headers);
+
+      try {
+        const saved = localStorage.getItem(MAPPING_STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved) as Record<string, string>;
+          (Object.keys(auto) as StockColumnKey[]).forEach((field) => {
+            if (auto[field] === -1 && parsed[field]) {
+              const idx = headers.indexOf(parsed[field]);
+              if (idx !== -1) auto[field] = idx;
+            }
+          });
+        }
+      } catch {
+        // ignore
+      }
+
+      setCsvHeaders(headers);
+      setCsvRows(rows);
+      setCsvMapping(auto);
+      setStatusMsg(`Detected ${headers.length} columns and ${rows.length} rows.`);
+    });
   }
 
   function applyCsvImport() {
@@ -216,7 +414,6 @@ export default function App() {
       setErrorMsg('No valid rows found in CSV.');
       return;
     }
-    // Persist header-name mapping for next upload
     try {
       const saved: Record<string, string> = {};
       (Object.keys(mapping) as StockColumnKey[]).forEach((k) => {
@@ -224,33 +421,23 @@ export default function App() {
       });
       localStorage.setItem(MAPPING_STORAGE_KEY, JSON.stringify(saved));
     } catch {
-      // Ignore storage errors
+      // ignore
     }
     setStock((prev) => [...imported, ...prev]);
-    updateInfo('last_updated', new Date().toISOString());
+    setDirty(true);
     setCsvHeaders([]);
     setCsvRows([]);
-    setStatusMsg(`Imported ${imported.length} rows and saved column mapping.`);
+    setStatusMsg(`Staged ${imported.length} rows from CSV. Click "Save to Google Sheet" to persist.`);
   }
 
-  function loadLiveFromInput(e: Event) {
+  function openPublicFromInput(e: Event) {
     e.preventDefault();
-    const clean = extractSheetId(sheetInput());
+    const clean = extractSheetId(publicSheetInput());
     if (!clean) {
       setErrorMsg('Enter a valid Google Sheet URL or Sheet ID.');
       return;
     }
-    void loadSheet(clean);
-  }
-
-  function resetToDemo() {
-    setSheetId('');
-    setSheetInput('');
-    setSourceMode('demo');
-    setInfo({ ...DEMO_PHARMACY, last_updated: new Date().toISOString() });
-    setStock(DEMO_STOCK.map((x) => ({ ...x })));
-    setErrorMsg('');
-    setStatusMsg('Switched back to Demo Mode.');
+    void loadPublicById(clean, true);
   }
 
   return (
@@ -260,441 +447,568 @@ export default function App() {
           <div class="brand-badge">Rx</div>
           <div>
             <h1>UPFSDA Pharmacy Portal</h1>
-            <p>Zero-Backend Demo &bull; Vite + SolidJS + TS</p>
+            <p>Zero-Backend Google Drive + Sheets (End-to-End)</p>
           </div>
         </div>
-        <nav class="tabs" aria-label="Portal sections">
-          <button class={`tab ${tab() === 'viewer' ? 'active' : ''}`} onClick={() => setTab('viewer')}>
-            Public Viewer
+        <nav class="tabs" aria-label="Role views">
+          <button class={`tab ${role() === 'client' ? 'active' : ''}`} onClick={() => setRole('client')}>
+            Client
           </button>
-          <button class={`tab ${tab() === 'owner' ? 'active' : ''}`} onClick={() => setTab('owner')}>
-            Owner Dashboard
+          <button class={`tab ${role() === 'public' ? 'active' : ''}`} onClick={() => setRole('public')}>
+            Public
           </button>
-          <button class={`tab ${tab() === 'qr' ? 'active' : ''}`} onClick={() => setTab('qr')}>
+          <button class={`tab ${role() === 'qr' ? 'active' : ''}`} onClick={() => setRole('qr')}>
             QR Poster
+          </button>
+          <button class={`tab ${role() === 'admin' ? 'active' : ''}`} onClick={() => setRole('admin')}>
+            Admin
           </button>
         </nav>
       </header>
 
-      <Show when={sourceMode() === 'demo'}>
-        <div class="banner warn no-print">
-          <strong>Demo Mode:</strong> Showing local sample data. Connect any public Google Sheet ID in the{' '}
-          <strong>Owner Dashboard</strong> (or pass <code>?id=SHEET_ID</code> in the URL) to test live{' '}
-          <code>gviz/tq</code> reads.
-        </div>
-      </Show>
-
       <Show when={errorMsg()}>
         <div class="banner error no-print">{errorMsg()}</div>
       </Show>
-
       <Show when={statusMsg()}>
         <div class="banner ok no-print">{statusMsg()}</div>
       </Show>
 
-      <Show when={tab() === 'viewer'}>
-        <section class="card">
-          <div class="profile-grid">
-            <Show
-              when={info().pharmacist_photo_url}
-              fallback={<div class="avatar">Pharmacist<br />Photo</div>}
-            >
-              <img class="avatar" src={info().pharmacist_photo_url} alt={info().pharmacist_name} />
-            </Show>
-            <div>
-              <div class="profile-title">
-                <h2>{info().pharmacy_name}</h2>
-                <span class="pill">{info().pharmacy_type} Pharmacy</span>
-                <Show when={sourceMode() === 'live'}>
-                  <span class="pill">Live Sheet</span>
-                </Show>
-              </div>
-              <div class="meta-grid">
-                <div class="meta-item">
-                  <span>License Number</span>
-                  <strong>{info().license_number || '—'}</strong>
-                </div>
-                <div class="meta-item">
-                  <span>Licensee Name</span>
-                  <strong>{info().licensee_name || '—'}</strong>
-                </div>
-                <div class="meta-item">
-                  <span>Appointed Pharmacist</span>
-                  <strong>{info().pharmacist_name || '—'}</strong>
-                </div>
-                <div class="meta-item">
-                  <span>Pharmacist Reg. No.</span>
-                  <strong>{info().pharmacist_reg_no || '—'}</strong>
-                </div>
-                <div class="meta-item">
-                  <span>Premises Address</span>
-                  <strong>{info().premises_address || '—'}</strong>
-                </div>
-                <div class="meta-item">
-                  <span>Last Updated</span>
-                  <strong>{formatDate(info().last_updated)}</strong>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="controls">
-            <input
-              type="search"
-              placeholder="Search brand, generic salt, or manufacturer..."
-              value={search()}
-              onInput={(e) => setSearch(e.currentTarget.value)}
-            />
-            <select
-              aria-label="Stock filter"
-              value={stockFilter()}
-              onChange={(e) => setStockFilter(e.currentTarget.value as 'all' | 'in' | 'out')}
-            >
-              <option value="all">All Stock ({stock().length})</option>
-              <option value="in">In Stock</option>
-              <option value="out">Out of Stock</option>
-            </select>
-            <Show when={loading()}>
-              <span class="muted">Loading…</span>
-            </Show>
-          </div>
-
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Brand</th>
-                  <th>Generic / Salt</th>
-                  <th>Manufacturer</th>
-                  <Show when={info().pharmacy_type === 'Hospital'}>
-                    <th class="num">PTR (₹)</th>
-                  </Show>
-                  <th class="num">PTC (₹)</th>
-                  <th>Stock</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={filteredStock()}>
-                  {(item) => {
-                    const isOut = () => item.stock_status.toLowerCase().includes('out');
-                    return (
-                      <tr>
-                        <td><strong>{item.brand_name}</strong></td>
-                        <td>{item.generic_name}</td>
-                        <td>{item.manufacturer_name}</td>
-                        <Show when={info().pharmacy_type === 'Hospital'}>
-                          <td class="num">₹{item.ptr.toFixed(2)}</td>
-                        </Show>
-                        <td class="num">₹{item.ptc.toFixed(2)}</td>
-                        <td>
-                          <span class={`pill ${isOut() ? 'out' : ''}`}>{item.stock_status}</span>
-                        </td>
-                      </tr>
-                    );
-                  }}
-                </For>
-              </tbody>
-            </table>
-            <Show when={filteredStock().length === 0}>
-              <p class="muted" style={{ 'text-align': 'center', padding: '18px 0 6px' }}>
-                No matching medicines found.
-              </p>
-            </Show>
-          </div>
-        </section>
-      </Show>
-
-      <Show when={tab() === 'owner'}>
-        <section class="card">
-          <h3 style={{ margin: '0 0 10px' }}>Connect Live Public Google Sheet (Optional)</h3>
-          <p class="muted" style={{ margin: '0 0 10px' }}>
-            Paste any Google Sheet URL or ID shared as <em>Anyone with the link: Viewer</em> with tabs{' '}
-            <code>Pharmacy_Info</code> and <code>Stock_And_Pricing</code>.
-          </p>
-          <form class="row-inline" onSubmit={loadLiveFromInput}>
-            <input
-              type="text"
-              style={{ flex: '1 1 320px' }}
-              placeholder="https://docs.google.com/spreadsheets/d/SHEET_ID/edit"
-              value={sheetInput()}
-              onInput={(e) => setSheetInput(e.currentTarget.value)}
-            />
-            <button class="btn primary" type="submit" disabled={loading()}>
-              Load Live Sheet
-            </button>
-            <Show when={sourceMode() === 'live'}>
-              <button class="btn" type="button" onClick={resetToDemo}>
-                Reset Demo
+      {/* ==================== CLIENT VIEW ==================== */}
+      <Show when={role() === 'client'}>
+        <Show when={!isSignedIn()}>
+          <section class="card">
+            <h2 style={{ margin: '0 0 8px' }}>Pharmacy Owner Sign-In</h2>
+            <p class="muted" style={{ margin: '0 0 14px' }}>
+              Signs in with Google using <code>{DRIVE_FILE_SCOPE}</code> to create or load your isolated{' '}
+              <code>{SPREADSHEET_TITLE}</code> spreadsheet inside your own Google Drive.
+            </p>
+            <div class="row-inline">
+              <button class="btn primary" disabled={busy()} onClick={() => void signInWithGoogle()}>
+                {busy() ? 'Connecting…' : 'Sign in with Google'}
               </button>
-            </Show>
-          </form>
-        </section>
+              <Show when={!clientId()}>
+                <button class="btn" onClick={() => setRole('admin')}>
+                  Configure OAuth Client ID
+                </button>
+              </Show>
+            </div>
+          </section>
+        </Show>
 
-        <section class="card">
-          <h3 style={{ margin: '0 0 12px' }}>Pharmacy Profile &amp; Compressed Photo</h3>
-          <div class="form-grid">
-            <div class="field">
-              <label>Pharmacy Name</label>
-              <input
-                type="text"
-                value={info().pharmacy_name}
-                onInput={(e) => updateInfo('pharmacy_name', e.currentTarget.value)}
-              />
-            </div>
-            <div class="field">
-              <label>Pharmacy Type (controls PTR column)</label>
-              <select
-                value={info().pharmacy_type}
-                onChange={(e) => updateInfo('pharmacy_type', e.currentTarget.value as 'Hospital' | 'Retail')}
-              >
-                <option value="Hospital">Hospital (shows PTR)</option>
-                <option value="Retail">Retail</option>
-              </select>
-            </div>
-            <div class="field">
-              <label>License Number</label>
-              <input
-                type="text"
-                value={info().license_number}
-                onInput={(e) => updateInfo('license_number', e.currentTarget.value)}
-              />
-            </div>
-            <div class="field">
-              <label>Licensee Name</label>
-              <input
-                type="text"
-                value={info().licensee_name}
-                onInput={(e) => updateInfo('licensee_name', e.currentTarget.value)}
-              />
-            </div>
-            <div class="field">
-              <label>Pharmacist Name</label>
-              <input
-                type="text"
-                value={info().pharmacist_name}
-                onInput={(e) => updateInfo('pharmacist_name', e.currentTarget.value)}
-              />
-            </div>
-            <div class="field">
-              <label>Pharmacist Reg. No.</label>
-              <input
-                type="text"
-                value={info().pharmacist_reg_no}
-                onInput={(e) => updateInfo('pharmacist_reg_no', e.currentTarget.value)}
-              />
-            </div>
-            <div class="field" style={{ 'grid-column': '1 / -1' }}>
-              <label>Premises Address</label>
-              <input
-                type="text"
-                value={info().premises_address}
-                onInput={(e) => updateInfo('premises_address', e.currentTarget.value)}
-              />
-            </div>
-            <div class="field" style={{ 'grid-column': '1 / -1' }}>
-              <label>
-                Pharmacist Photo (auto-compressed data URL &le; {MAX_DATA_URL_LENGTH.toLocaleString()} chars)
-              </label>
+        <Show when={isSignedIn()}>
+          <section class="card">
+            <div class="row-inline" style={{ 'justify-content': 'space-between' }}>
+              <div>
+                <strong>Signed in</strong>
+                <div class="muted">
+                  Sheet ID: <code>{sheetId() || 'Not created yet'}</code>
+                  <Show when={isPublicShared() === true}> &bull; Publicly readable</Show>
+                  <Show when={isPublicShared() === false}> &bull; NOT publicly shared</Show>
+                </div>
+              </div>
               <div class="row-inline">
-                <input type="file" accept="image/*" onChange={handlePhotoUpload} />
-                <Show when={info().pharmacist_photo_url}>
-                  <span class="muted">
-                    Current size: {info().pharmacist_photo_url.length.toLocaleString()} chars
-                  </span>
+                <Show when={!sheetId()}>
+                  <button class="btn primary" disabled={busy()} onClick={() => void initializeNewSheet()}>
+                    Create My Portal Sheet
+                  </button>
+                </Show>
+                <Show when={sheetId()}>
+                  <button class="btn primary" disabled={busy()} onClick={() => void saveChangesToSheet()}>
+                    {dirty() ? 'Save Changes to Sheet *' : 'Save to Google Sheet'}
+                  </button>
+                  <button
+                    class="btn"
+                    onClick={() => {
+                      setPublicSheetInput(sheetId());
+                      setRole('public');
+                      void loadPublicById(sheetId(), true);
+                    }}
+                  >
+                    Test Public View
+                  </button>
+                </Show>
+                <button class="btn" onClick={signOut}>
+                  Sign Out
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <Show when={sheetId()}>
+            <section class="card">
+              <h3 style={{ margin: '0 0 12px' }}>Tab 1: {INFO_TAB}</h3>
+              <div class="form-grid">
+                <div class="field">
+                  <label>Pharmacy Name</label>
+                  <input
+                    type="text"
+                    value={info().pharmacy_name}
+                    onInput={(e) => updateInfo('pharmacy_name', e.currentTarget.value)}
+                  />
+                </div>
+                <div class="field">
+                  <label>Pharmacy Type</label>
+                  <select
+                    value={info().pharmacy_type}
+                    onChange={(e) => updateInfo('pharmacy_type', e.currentTarget.value as 'Hospital' | 'Retail')}
+                  >
+                    <option value="Hospital">Hospital (shows PTR)</option>
+                    <option value="Retail">Retail</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>License Number</label>
+                  <input
+                    type="text"
+                    value={info().license_number}
+                    onInput={(e) => updateInfo('license_number', e.currentTarget.value)}
+                  />
+                </div>
+                <div class="field">
+                  <label>Licensee Name</label>
+                  <input
+                    type="text"
+                    value={info().licensee_name}
+                    onInput={(e) => updateInfo('licensee_name', e.currentTarget.value)}
+                  />
+                </div>
+                <div class="field">
+                  <label>Appointed Pharmacist Name</label>
+                  <input
+                    type="text"
+                    value={info().pharmacist_name}
+                    onInput={(e) => updateInfo('pharmacist_name', e.currentTarget.value)}
+                  />
+                </div>
+                <div class="field">
+                  <label>Pharmacist Reg. No.</label>
+                  <input
+                    type="text"
+                    value={info().pharmacist_reg_no}
+                    onInput={(e) => updateInfo('pharmacist_reg_no', e.currentTarget.value)}
+                  />
+                </div>
+                <div class="field" style={{ 'grid-column': '1 / -1' }}>
+                  <label>Premises Address</label>
+                  <input
+                    type="text"
+                    value={info().premises_address}
+                    onInput={(e) => updateInfo('premises_address', e.currentTarget.value)}
+                  />
+                </div>
+                <div class="field" style={{ 'grid-column': '1 / -1' }}>
+                  <label>
+                    Pharmacist Photo (compressed data URL &le; {MAX_DATA_URL_LENGTH.toLocaleString()} chars)
+                  </label>
+                  <div class="row-inline">
+                    <input type="file" accept="image/*" onChange={handlePhotoUpload} />
+                    <Show when={info().pharmacist_photo_url}>
+                      <img
+                        src={info().pharmacist_photo_url}
+                        alt="Preview"
+                        style={{ width: '48px', height: '56px', 'object-fit': 'cover', 'border-radius': '6px' }}
+                      />
+                      <span class="muted">
+                        {info().pharmacist_photo_url.length.toLocaleString()} chars
+                      </span>
+                      <button type="button" class="btn" onClick={() => updateInfo('pharmacist_photo_url', '')}>
+                        Clear
+                      </button>
+                    </Show>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="card">
+              <h3 style={{ margin: '0 0 8px' }}>CSV Bulk Import ({STOCK_TAB})</h3>
+              <p class="muted" style={{ margin: '0 0 10px' }}>
+                Upload any pharmacy billing CSV. Columns auto-match and your mapping is saved locally.
+              </p>
+              <input type="file" accept=".csv,text/csv" onChange={parseCsvFile} />
+
+              <Show when={csvHeaders().length > 0}>
+                <div class="form-grid" style={{ margin: '12px 0' }}>
+                  <For each={STOCK_COLUMNS}>
+                    {(col) => (
+                      <div class="field">
+                        <label>{col.label}</label>
+                        <select
+                          value={csvMapping()[col.key]}
+                          onChange={(e) =>
+                            setCsvMapping((prev) => ({
+                              ...prev,
+                              [col.key]: Number(e.currentTarget.value),
+                            }))
+                          }
+                        >
+                          <option value={-1}>— Skip —</option>
+                          <For each={csvHeaders()}>
+                            {(h, i) => <option value={i()}>{h}</option>}
+                          </For>
+                        </select>
+                      </div>
+                    )}
+                  </For>
+                </div>
+                <div class="row-inline">
+                  <button type="button" class="btn primary" onClick={applyCsvImport}>
+                    Stage {csvRows().length} Rows
+                  </button>
                   <button
                     type="button"
                     class="btn"
-                    onClick={() => updateInfo('pharmacist_photo_url', '')}
+                    onClick={() => {
+                      setCsvHeaders([]);
+                      setCsvRows([]);
+                    }}
                   >
-                    Clear
+                    Cancel
                   </button>
-                </Show>
+                </div>
+              </Show>
+            </section>
+
+            <section class="card">
+              <h3 style={{ margin: '0 0 10px' }}>Tab 2: {STOCK_TAB} ({stock().length} rows)</h3>
+              <form class="form-grid" style={{ 'margin-bottom': '14px' }} onSubmit={addMedicineRow}>
+                <div class="field">
+                  <label>Brand Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={newRow().brand_name}
+                    onInput={(e) => setNewRow((r) => ({ ...r, brand_name: e.currentTarget.value }))}
+                  />
+                </div>
+                <div class="field">
+                  <label>Generic / Salt</label>
+                  <input
+                    type="text"
+                    value={newRow().generic_name}
+                    onInput={(e) => setNewRow((r) => ({ ...r, generic_name: e.currentTarget.value }))}
+                  />
+                </div>
+                <div class="field">
+                  <label>Manufacturer</label>
+                  <input
+                    type="text"
+                    value={newRow().manufacturer_name}
+                    onInput={(e) => setNewRow((r) => ({ ...r, manufacturer_name: e.currentTarget.value }))}
+                  />
+                </div>
+                <div class="field">
+                  <label>PTR (INR)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={newRow().ptr}
+                    onInput={(e) => setNewRow((r) => ({ ...r, ptr: parseFloat(e.currentTarget.value) || 0 }))}
+                  />
+                </div>
+                <div class="field">
+                  <label>PTC (INR)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={newRow().ptc}
+                    onInput={(e) => setNewRow((r) => ({ ...r, ptc: parseFloat(e.currentTarget.value) || 0 }))}
+                  />
+                </div>
+                <div class="field">
+                  <label>Stock Status</label>
+                  <input
+                    type="text"
+                    value={newRow().stock_status}
+                    onInput={(e) => setNewRow((r) => ({ ...r, stock_status: e.currentTarget.value }))}
+                  />
+                </div>
+                <div style={{ 'grid-column': '1 / -1' }}>
+                  <button type="submit" class="btn primary">Add Row</button>
+                </div>
+              </form>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Brand</th>
+                      <th>Generic</th>
+                      <th>Manufacturer</th>
+                      <th class="num">PTR</th>
+                      <th class="num">PTC</th>
+                      <th>Status</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <For each={stock()}>
+                      {(item, i) => (
+                        <tr>
+                          <td><strong>{item.brand_name}</strong></td>
+                          <td>{item.generic_name}</td>
+                          <td>{item.manufacturer_name}</td>
+                          <td class="num">₹{item.ptr.toFixed(2)}</td>
+                          <td class="num">₹{item.ptc.toFixed(2)}</td>
+                          <td>{item.stock_status}</td>
+                          <td class="num">
+                            <button type="button" class="btn danger" onClick={() => removeRow(i())}>
+                              Delete
+                            </button>
+                          </td>
+                        </tr>
+                      )}
+                    </For>
+                  </tbody>
+                </table>
               </div>
-            </div>
-          </div>
+            </section>
+          </Show>
+        </Show>
+      </Show>
+
+      {/* ==================== PUBLIC VIEW ==================== */}
+      <Show when={role() === 'public'}>
+        <section class="card no-print">
+          <form class="row-inline" onSubmit={openPublicFromInput}>
+            <input
+              type="text"
+              style={{ flex: '1 1 320px' }}
+              placeholder="Paste public Google Sheet ID or URL to simulate QR scan"
+              value={publicSheetInput()}
+              onInput={(e) => setPublicSheetInput(e.currentTarget.value)}
+            />
+            <button type="submit" class="btn primary" disabled={busy()}>
+              {busy() ? 'Fetching…' : 'Fetch Public Sheet'}
+            </button>
+          </form>
         </section>
 
-        <section class="card">
-          <h3 style={{ margin: '0 0 8px' }}>Smart CSV Importer (Auto-Maps Headers Once)</h3>
-          <p class="muted" style={{ margin: '0 0 12px' }}>
-            Upload any CSV export from Marg, Vyapar, Busy, or Excel. Headers are auto-matched and remembered.
-          </p>
-          <div class="row-inline" style={{ 'margin-bottom': '12px' }}>
-            <input type="file" accept=".csv,text/csv" onChange={handleCsvFile} />
-            <button type="button" class="btn" onClick={() => parseCsvText(SAMPLE_CSV)}>
-              Load Sample CSV
-            </button>
-          </div>
-
-          <Show when={csvHeaders().length > 0}>
-            <div class="form-grid" style={{ 'margin-bottom': '12px' }}>
-              <For each={STOCK_COLUMNS}>
-                {(col) => (
-                  <div class="field">
-                    <label>{col.label}</label>
-                    <select
-                      value={csvMapping()[col.key]}
-                      onChange={(e) =>
-                        setCsvMapping((prev) => ({
-                          ...prev,
-                          [col.key]: Number(e.currentTarget.value),
-                        }))
-                      }
-                    >
-                      <option value={-1}>— Skip / Unmapped —</option>
-                      <For each={csvHeaders()}>
-                        {(h, i) => <option value={i()}>{h}</option>}
-                      </For>
-                    </select>
+        <Show when={publicInfo()}>
+          {(infoData) => (
+            <>
+              <section class="card">
+                <div class="profile-grid">
+                  <Show
+                    when={infoData().pharmacist_photo_url}
+                    fallback={<div class="avatar">No<br />Photo</div>}
+                  >
+                    <img class="avatar" src={infoData().pharmacist_photo_url} alt={infoData().pharmacist_name} />
+                  </Show>
+                  <div>
+                    <div class="profile-title">
+                      <h2>{infoData().pharmacy_name || 'Unnamed Pharmacy'}</h2>
+                      <span class="pill">{infoData().pharmacy_type} Pharmacy</span>
+                      <span class="pill">{publicFromCache() ? '60s Cache' : 'Live gviz/tq'}</span>
+                    </div>
+                    <div class="meta-grid">
+                      <div class="meta-item">
+                        <span>License Number</span>
+                        <strong>{infoData().license_number || '—'}</strong>
+                      </div>
+                      <div class="meta-item">
+                        <span>Licensee Name</span>
+                        <strong>{infoData().licensee_name || '—'}</strong>
+                      </div>
+                      <div class="meta-item">
+                        <span>Appointed Pharmacist</span>
+                        <strong>{infoData().pharmacist_name || '—'}</strong>
+                      </div>
+                      <div class="meta-item">
+                        <span>Pharmacist Reg. No.</span>
+                        <strong>{infoData().pharmacist_reg_no || '—'}</strong>
+                      </div>
+                      <div class="meta-item">
+                        <span>Premises Address</span>
+                        <strong>{infoData().premises_address || '—'}</strong>
+                      </div>
+                      <div class="meta-item">
+                        <span>Last Updated</span>
+                        <strong>{formatDate(infoData().last_updated)}</strong>
+                      </div>
+                    </div>
                   </div>
-                )}
-              </For>
+                </div>
+              </section>
+
+              <section class="card">
+                <div class="controls">
+                  <input
+                    type="search"
+                    placeholder="Search brand, generic salt, or manufacturer..."
+                    value={publicSearch()}
+                    onInput={(e) => setPublicSearch(e.currentTarget.value)}
+                  />
+                  <select
+                    aria-label="Stock filter"
+                    value={publicFilter()}
+                    onChange={(e) => setPublicFilter(e.currentTarget.value as 'all' | 'in' | 'out')}
+                  >
+                    <option value="all">All Stock ({publicStock().length})</option>
+                    <option value="in">In Stock</option>
+                    <option value="out">Out of Stock</option>
+                  </select>
+                </div>
+
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Brand</th>
+                        <th>Generic / Salt</th>
+                        <th>Manufacturer</th>
+                        <Show when={infoData().pharmacy_type === 'Hospital'}>
+                          <th class="num">PTR (₹)</th>
+                        </Show>
+                        <th class="num">PTC (₹)</th>
+                        <th>Stock</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={filteredPublicStock()}>
+                        {(item) => {
+                          const isOut = () => item.stock_status.toLowerCase().includes('out');
+                          return (
+                            <tr>
+                              <td><strong>{item.brand_name}</strong></td>
+                              <td>{item.generic_name}</td>
+                              <td>{item.manufacturer_name}</td>
+                              <Show when={infoData().pharmacy_type === 'Hospital'}>
+                                <td class="num">₹{item.ptr.toFixed(2)}</td>
+                              </Show>
+                              <td class="num">₹{item.ptc.toFixed(2)}</td>
+                              <td>
+                                <span class={`pill ${isOut() ? 'out' : ''}`}>{item.stock_status}</span>
+                              </td>
+                            </tr>
+                          );
+                        }}
+                      </For>
+                    </tbody>
+                  </table>
+                  <Show when={filteredPublicStock().length === 0}>
+                    <p class="muted" style={{ 'text-align': 'center', padding: '16px 0 6px' }}>
+                      No matching medicines found.
+                    </p>
+                  </Show>
+                </div>
+              </section>
+            </>
+          )}
+        </Show>
+      </Show>
+
+      {/* ==================== QR POSTER ==================== */}
+      <Show when={role() === 'qr'}>
+        <section class="card">
+          <Show
+            when={activeShareSheetId()}
+            fallback={
+              <p class="muted" style={{ 'text-align': 'center' }}>
+                Sign in as a Client and create your sheet (or load a public Sheet ID) to generate a live QR poster.
+              </p>
+            }
+          >
+            <div class="poster">
+              <div class="pill" style={{ 'margin-bottom': '8px' }}>UPFSDA Compliance Portal</div>
+              <h2>{(sheetId() ? info().pharmacy_name : publicInfo()?.pharmacy_name) || 'Pharmacy'}</h2>
+              <p class="muted" style={{ margin: '0 0 6px' }}>
+                License No:{' '}
+                <strong>{(sheetId() ? info().license_number : publicInfo()?.license_number) || '—'}</strong>
+              </p>
+              <Show when={qrDataUrl()}>
+                <img src={qrDataUrl()} alt="Pharmacy QR Code" />
+              </Show>
+              <p style={{ margin: '0 0 8px', 'font-weight': 600, 'font-size': '14px' }}>
+                Scan for live medicine stock, PTR &amp; PTC prices
+              </p>
+              <div class="poster-url">{publicPortalUrl()}</div>
             </div>
-            <div class="row-inline">
-              <button type="button" class="btn primary" onClick={applyCsvImport}>
-                Import {csvRows().length} Rows
+            <div class="row-inline no-print" style={{ 'justify-content': 'center', 'margin-top': '16px' }}>
+              <button type="button" class="btn primary" onClick={() => window.print()}>
+                Print Poster
               </button>
-              <button
-                type="button"
-                class="btn"
-                onClick={() => {
-                  setCsvHeaders([]);
-                  setCsvRows([]);
-                }}
-              >
-                Cancel
-              </button>
+              <Show when={qrDataUrl()}>
+                <a class="btn" href={qrDataUrl()} download="upfsda-qr-poster.png">
+                  Download QR PNG
+                </a>
+              </Show>
             </div>
           </Show>
         </section>
-
-        <section class="card">
-          <h3 style={{ margin: '0 0 10px' }}>Add / Manage Stock Rows ({stock().length})</h3>
-          <form class="form-grid" style={{ 'margin-bottom': '14px' }} onSubmit={addMedicineRow}>
-            <div class="field">
-              <label>Brand Name</label>
-              <input
-                type="text"
-                required
-                value={newRow().brand_name}
-                onInput={(e) => setNewRow((r) => ({ ...r, brand_name: e.currentTarget.value }))}
-              />
-            </div>
-            <div class="field">
-              <label>Generic / Salt</label>
-              <input
-                type="text"
-                value={newRow().generic_name}
-                onInput={(e) => setNewRow((r) => ({ ...r, generic_name: e.currentTarget.value }))}
-              />
-            </div>
-            <div class="field">
-              <label>Manufacturer</label>
-              <input
-                type="text"
-                value={newRow().manufacturer_name}
-                onInput={(e) => setNewRow((r) => ({ ...r, manufacturer_name: e.currentTarget.value }))}
-              />
-            </div>
-            <div class="field">
-              <label>PTR (INR)</label>
-              <input
-                type="number"
-                step="0.01"
-                value={newRow().ptr}
-                onInput={(e) => setNewRow((r) => ({ ...r, ptr: parseFloat(e.currentTarget.value) || 0 }))}
-              />
-            </div>
-            <div class="field">
-              <label>PTC (INR)</label>
-              <input
-                type="number"
-                step="0.01"
-                value={newRow().ptc}
-                onInput={(e) => setNewRow((r) => ({ ...r, ptc: parseFloat(e.currentTarget.value) || 0 }))}
-              />
-            </div>
-            <div class="field">
-              <label>Stock Status</label>
-              <input
-                type="text"
-                value={newRow().stock_status}
-                onInput={(e) => setNewRow((r) => ({ ...r, stock_status: e.currentTarget.value }))}
-              />
-            </div>
-            <div style={{ 'grid-column': '1 / -1' }}>
-              <button type="submit" class="btn primary">
-                Add Medicine Row
-              </button>
-            </div>
-          </form>
-
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Brand</th>
-                  <th>Generic</th>
-                  <th class="num">PTR</th>
-                  <th class="num">PTC</th>
-                  <th>Status</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                <For each={stock()}>
-                  {(item, i) => (
-                    <tr>
-                      <td><strong>{item.brand_name}</strong></td>
-                      <td>{item.generic_name}</td>
-                      <td class="num">₹{item.ptr.toFixed(2)}</td>
-                      <td class="num">₹{item.ptc.toFixed(2)}</td>
-                      <td>{item.stock_status}</td>
-                      <td class="num">
-                        <button type="button" class="btn danger" onClick={() => removeRow(i())}>
-                          Delete
-                        </button>
-                      </td>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
-          </div>
-        </section>
       </Show>
 
-      <Show when={tab() === 'qr'}>
+      {/* ==================== ADMIN VIEW ==================== */}
+      <Show when={role() === 'admin'}>
         <section class="card">
-          <div class="poster">
-            <div class="pill" style={{ 'margin-bottom': '8px' }}>UPFSDA Compliance Portal</div>
-            <h2>{info().pharmacy_name}</h2>
-            <p class="muted" style={{ margin: '0 0 6px' }}>
-              License No: <strong>{info().license_number || '—'}</strong>
-            </p>
-            <p class="muted" style={{ margin: 0 }}>
-              Pharmacist: {info().pharmacist_name || '—'} ({info().pharmacist_reg_no || '—'})
-            </p>
-            <Show when={qrDataUrl()}>
-              <img src={qrDataUrl()} alt="Pharmacy Stock & Pricing QR Code" />
-            </Show>
-            <p style={{ margin: '0 0 8px', 'font-weight': 600, 'font-size': '14px' }}>
-              Scan for live medicine stock, PTR &amp; PTC prices
-            </p>
-            <div class="poster-url">{portalUrl()}</div>
-          </div>
-          <div class="row-inline no-print" style={{ 'justify-content': 'center', 'margin-top': '16px' }}>
-            <button type="button" class="btn primary" onClick={() => window.print()}>
-              Print Poster
+          <h3 style={{ margin: '0 0 10px' }}>Google OAuth 2.0 Setup</h3>
+          <p class="muted" style={{ margin: '0 0 12px' }}>
+            In Google Cloud Console: enable <strong>Google Drive API</strong> and <strong>Google Sheets API</strong>,
+            add <code>{origin()}</code> to <em>Authorized JavaScript origins</em>, and paste your Web Client ID below.
+          </p>
+          <div class="row-inline">
+            <input
+              type="text"
+              style={{ flex: '1 1 360px' }}
+              placeholder="123456789-abcdef.apps.googleusercontent.com"
+              value={clientIdDraft()}
+              onInput={(e) => setClientIdDraft(e.currentTarget.value)}
+            />
+            <button type="button" class="btn primary" onClick={persistClientId}>
+              Save Client ID
             </button>
-            <Show when={qrDataUrl()}>
-              <a class="btn" href={qrDataUrl()} download="upfsda-qr-poster.png">
-                Download QR PNG
-              </a>
-            </Show>
           </div>
+        </section>
+
+        <section class="card">
+          <h3 style={{ margin: '0 0 10px' }}>Diagnostics &amp; Controls</h3>
+          <div class="meta-grid" style={{ 'margin-bottom': '14px' }}>
+            <div class="meta-item">
+              <span>Current Origin</span>
+              <code>{origin()}</code>
+            </div>
+            <div class="meta-item">
+              <span>GIS Script Loaded</span>
+              <strong>{isGisLoaded() ? 'Yes' : 'Not yet'}</strong>
+            </div>
+            <div class="meta-item">
+              <span>OAuth Scope</span>
+              <code>{DRIVE_FILE_SCOPE}</code>
+            </div>
+            <div class="meta-item">
+              <span>Session Status</span>
+              <strong>{isSignedIn() ? 'Authenticated' : 'Signed out'}</strong>
+            </div>
+            <div class="meta-item">
+              <span>Active Sheet ID</span>
+              <code>{activeShareSheetId() || 'None'}</code>
+            </div>
+            <div class="meta-item">
+              <span>Public Link Sharing</span>
+              <strong>
+                {isPublicShared() === null ? 'Unknown' : isPublicShared() ? 'Anyone: Viewer' : 'Restricted'}
+              </strong>
+            </div>
+          </div>
+
+          <Show when={sheetId()}>
+            <div class="row-inline">
+              <a
+                class="btn"
+                href={`https://docs.google.com/spreadsheets/d/${sheetId()}/edit`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Open Sheet in Google Drive
+              </a>
+              <button type="button" class="btn" disabled={busy()} onClick={() => void repairPublicSharing()}>
+                Re-apply Public Viewer Permission
+              </button>
+              <button type="button" class="btn primary" disabled={busy()} onClick={() => void initializeNewSheet()}>
+                Re-initialize New Sheet
+              </button>
+            </div>
+          </Show>
         </section>
       </Show>
     </div>

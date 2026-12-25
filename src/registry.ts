@@ -5,6 +5,21 @@ export const REGISTRY_SHEET_ID = (env.VITE_REGISTRY_SHEET_ID ?? '').trim();
 export const REGISTRY_WEBAPP_URL = (env.VITE_REGISTRY_WEBAPP_URL ?? '').trim();
 export const REGISTRY_TAB = 'Registry';
 
+export type PharmacyStatus = 'active' | 'overdue' | 'suspended';
+
+export interface RegistryEntry {
+  username: string;
+  sheetId: string;
+  status: PharmacyStatus;
+}
+
+export function normalizeStatus(raw: string | undefined | null): PharmacyStatus {
+  const val = String(raw ?? '').trim().toLowerCase();
+  if (val === 'overdue' || val === 'due' || val === 'pending') return 'overdue';
+  if (val === 'suspended' || val === 'blocked' || val === 'inactive' || val === 'paused') return 'suspended';
+  return 'active';
+}
+
 export function normalizeUsername(raw: string): string {
   return raw
     .toLowerCase()
@@ -18,7 +33,35 @@ export function isValidUsername(username: string): boolean {
   return /^[a-z0-9][a-z0-9-]{2,39}$/.test(username);
 }
 
-export async function lookupSheetIdByUsername(username: string, registrySheetId = REGISTRY_SHEET_ID): Promise<string | null> {
+export function maskValue(raw: string): string {
+  const s = raw.trim();
+  if (!s) return '—';
+  if (s.length <= 4) return '••••';
+  return `${s.slice(0, 2)}${'•'.repeat(Math.min(8, s.length - 4))}${s.slice(-2)}`;
+}
+
+export function getAppBasePath(pathname?: string): string {
+  const p = pathname ?? (typeof window !== 'undefined' ? window.location.pathname : '/');
+  if (p === '/upfsda-pharmacy-portal' || p.startsWith('/upfsda-pharmacy-portal/')) {
+    return '/upfsda-pharmacy-portal/';
+  }
+  return '/';
+}
+
+export function extractUsernameFromPath(pathname: string, basePath?: string): string | null {
+  const base = basePath ?? getAppBasePath(pathname);
+  const normalizedPath = pathname.endsWith('/') ? pathname : `${pathname}/`;
+  if (!normalizedPath.startsWith(base)) return null;
+  const rest = pathname.slice(base.length).replace(/^\/+|\/+$/g, '');
+  if (!rest || rest.includes('/') || rest.endsWith('.html') || rest.startsWith('assets')) return null;
+  const clean = normalizeUsername(rest);
+  return isValidUsername(clean) ? clean : null;
+}
+
+export async function lookupRegistryByUsername(
+  username: string,
+  registrySheetId = REGISTRY_SHEET_ID,
+): Promise<RegistryEntry | null> {
   const clean = normalizeUsername(username);
   if (!clean || !registrySheetId) return null;
 
@@ -36,12 +79,18 @@ export async function lookupSheetIdByUsername(username: string, registrySheetId 
   for (const row of table?.rows ?? []) {
     const u = String(row.c?.[0]?.v ?? '').toLowerCase().trim();
     const id = String(row.c?.[1]?.v ?? '').trim();
-    if (u === clean && id) return id;
+    const status = normalizeStatus(String(row.c?.[3]?.v ?? 'active'));
+    if (u === clean && id) {
+      return { username: u, sheetId: id, status };
+    }
   }
   return null;
 }
 
-export async function lookupUsernameBySheetId(sheetId: string, registrySheetId = REGISTRY_SHEET_ID): Promise<string | null> {
+export async function lookupRegistryBySheetId(
+  sheetId: string,
+  registrySheetId = REGISTRY_SHEET_ID,
+): Promise<RegistryEntry | null> {
   const cleanId = sheetId.trim();
   if (!cleanId || !registrySheetId) return null;
 
@@ -54,7 +103,10 @@ export async function lookupUsernameBySheetId(sheetId: string, registrySheetId =
   for (const row of table?.rows ?? []) {
     const u = String(row.c?.[0]?.v ?? '').toLowerCase().trim();
     const id = String(row.c?.[1]?.v ?? '').trim();
-    if (id === cleanId && u) return u;
+    const status = normalizeStatus(String(row.c?.[3]?.v ?? 'active'));
+    if (id === cleanId && u) {
+      return { username: u, sheetId: id, status };
+    }
   }
   return null;
 }
@@ -95,10 +147,11 @@ export async function registerUsername(
   }
 }
 
-export function buildPublicPharmacyUrl(options: { username?: string; baseUrl?: string }): string {
+export function buildPublicPharmacyUrl(options: { username?: string; origin?: string; basePath?: string }): string {
   const cleanUser = normalizeUsername(options.username ?? '');
   if (!cleanUser) return '';
-  const base = options.baseUrl ?? `${window.location.origin}${window.location.pathname}`;
-  const cleanBase = base.split('?')[0].split('#')[0];
-  return `${cleanBase}?u=${encodeURIComponent(cleanUser)}`;
+  const origin = options.origin ?? (typeof window !== 'undefined' ? window.location.origin : '');
+  const basePath = options.basePath ?? getAppBasePath();
+  const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
+  return `${origin}${normalizedBase}${encodeURIComponent(cleanUser)}`;
 }

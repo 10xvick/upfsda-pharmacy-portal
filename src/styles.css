@@ -266,6 +266,10 @@ body {
   text-align: center;
 }
 
+.avatar.blurred {
+  filter: blur(10px);
+}
+
 .thumb {
   width: 48px;
   height: 58px;

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Redirecting…</title>
+    <script>
+      (function () {
+        var path = window.location.pathname;
+        var base = path.indexOf('/upfsda-pharmacy-portal/') === 0 ? '/upfsda-pharmacy-portal/' : '/';
+        var rest = path.slice(base.length).replace(/^\/+|\/+$/g, '');
+        if (rest && rest !== 'privacy.html') {
+          try {
+            sessionStorage.setItem('upfsda_redirect_user', rest);
+          } catch (e) {}
+          window.location.replace(base + window.location.search + window.location.hash);
+        } else {
+          window.location.replace(base);
+        }
+      })();
+    </script>
+  </head>
+  <body></body>
+</html>

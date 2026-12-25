@@ -13,13 +13,17 @@ import { detectHeaderRow, parseSpreadsheetFile, runBillImageOcr } from './import
 import { compressPhotoToDataUrl } from './photo';
 import {
   buildPublicPharmacyUrl,
+  extractUsernameFromPath,
+  getAppBasePath,
   isValidUsername,
-  lookupSheetIdByUsername,
-  lookupUsernameBySheetId,
+  lookupRegistryBySheetId,
+  lookupRegistryByUsername,
+  maskValue,
   normalizeUsername,
   registerUsername,
   REGISTRY_SHEET_ID,
   REGISTRY_WEBAPP_URL,
+  type PharmacyStatus,
 } from './registry';
 import { fetchPublicSheetData } from './sheets';
 import {
@@ -90,11 +94,13 @@ export default function App() {
       }
     })(),
   );
+  const [ownerStatus, setOwnerStatus] = createSignal<PharmacyStatus>('active');
   const [usernameDraft, setUsernameDraft] = createSignal('');
 
   // Public storefront state
   const [publicLoading, setPublicLoading] = createSignal(false);
   const [publicError, setPublicError] = createSignal('');
+  const [publicStatus, setPublicStatus] = createSignal<PharmacyStatus>('active');
   const [publicInfo, setPublicInfo] = createSignal<PharmacyInfo | null>(null);
   const [publicStock, setPublicStock] = createSignal<StockItem[]>([]);
   const [publicSearch, setPublicSearch] = createSignal('');
@@ -201,19 +207,32 @@ export default function App() {
 
   onMount(async () => {
     const params = new URLSearchParams(window.location.search);
-    const userParam = params.get('u');
+    const queryUser = params.get('u');
+    let redirectedUser: string | null = null;
+    try {
+      redirectedUser = sessionStorage.getItem('upfsda_redirect_user');
+      if (redirectedUser) sessionStorage.removeItem('upfsda_redirect_user');
+    } catch {
+      // ignore
+    }
+    const pathUser = extractUsernameFromPath(window.location.pathname);
+    const targetUser = pathUser || redirectedUser || queryUser;
 
-    if (userParam && REGISTRY_SHEET_ID) {
+    if (targetUser && REGISTRY_SHEET_ID) {
+      if (redirectedUser && !pathUser) {
+        window.history.replaceState({}, '', `${getAppBasePath()}${encodeURIComponent(redirectedUser)}`);
+      }
       setMode('public');
       setPublicLoading(true);
       try {
-        const resolved = await lookupSheetIdByUsername(userParam);
-        if (!resolved) {
+        const entry = await lookupRegistryByUsername(targetUser);
+        if (!entry || entry.status === 'suspended') {
           setPublicError('This pharmacy listing is unavailable or not active.');
           setPublicLoading(false);
           return;
         }
-        await loadPublicById(resolved);
+        setPublicStatus(entry.status);
+        await loadPublicById(entry.sheetId);
       } catch {
         setPublicError('This page is busy right now. Please refresh in a few seconds.');
         setPublicLoading(false);
@@ -240,16 +259,18 @@ export default function App() {
         setInfo(data.info);
         setStock(data.stock);
         setDirty(false);
-        const existingUser = await lookupUsernameBySheetId(existing.id).catch(() => null);
-        if (existingUser) {
-          setClaimedUsername(existingUser);
+        const entry = await lookupRegistryBySheetId(existing.id).catch(() => null);
+        if (entry) {
+          setClaimedUsername(entry.username);
+          setOwnerStatus(entry.status);
           try {
-            localStorage.setItem(USERNAME_STORAGE_KEY, existingUser);
+            localStorage.setItem(USERNAME_STORAGE_KEY, entry.username);
           } catch {
             // ignore
           }
         } else {
           setClaimedUsername('');
+          setOwnerStatus('active');
           try {
             localStorage.removeItem(USERNAME_STORAGE_KEY);
           } catch {
@@ -295,6 +316,10 @@ export default function App() {
 
   async function handleSave() {
     clearAlerts();
+    if (ownerStatus() !== 'active') {
+      setErrorMsg('Stock updates are paused while your subscription renewal is pending.');
+      return;
+    }
     const token = accessToken();
     const id = sheetId();
     if (!token || !id) return;
@@ -352,7 +377,7 @@ export default function App() {
     } catch {
       // ignore
     }
-    setNotice(`Your custom link is ready: ?u=${result.username}`);
+    setNotice(`Your custom link is ready: ${buildPublicPharmacyUrl({ username: result.username })}`);
   }
 
   function updateInfo<K extends keyof PharmacyInfo>(key: K, value: PharmacyInfo[K]) {
@@ -560,13 +585,22 @@ export default function App() {
         <Show when={!publicLoading() && publicInfo()}>
           {(infoData) => (
             <>
+              <Show when={publicStatus() === 'overdue'}>
+                <div class="banner warn">
+                  Subscription renewal pending — some details on this listing are hidden until renewed.
+                </div>
+              </Show>
               <section class="card">
                 <div class="profile-grid">
                   <Show
                     when={infoData().pharmacist_photo_url}
                     fallback={<div class="avatar">No Photo</div>}
                   >
-                    <img class="avatar" src={infoData().pharmacist_photo_url} alt={infoData().pharmacist_name} />
+                    <img
+                      class={`avatar ${publicStatus() === 'overdue' ? 'blurred' : ''}`}
+                      src={infoData().pharmacist_photo_url}
+                      alt={infoData().pharmacist_name}
+                    />
                   </Show>
                   <div>
                     <div class="profile-title">
@@ -576,11 +610,19 @@ export default function App() {
                     <div class="meta-grid">
                       <div class="meta-item">
                         <span>Drug License</span>
-                        <strong>{infoData().license_number || '—'}</strong>
+                        <strong>
+                          {publicStatus() === 'overdue'
+                            ? maskValue(infoData().license_number || '')
+                            : infoData().license_number || '—'}
+                        </strong>
                       </div>
                       <div class="meta-item">
                         <span>Licensee</span>
-                        <strong>{infoData().licensee_name || '—'}</strong>
+                        <strong>
+                          {publicStatus() === 'overdue'
+                            ? maskValue(infoData().licensee_name || '')
+                            : infoData().licensee_name || '—'}
+                        </strong>
                       </div>
                       <div class="meta-item">
                         <span>Pharmacist</span>
@@ -588,11 +630,19 @@ export default function App() {
                       </div>
                       <div class="meta-item">
                         <span>Registration No.</span>
-                        <strong>{infoData().pharmacist_reg_no || '—'}</strong>
+                        <strong>
+                          {publicStatus() === 'overdue'
+                            ? maskValue(infoData().pharmacist_reg_no || '')
+                            : infoData().pharmacist_reg_no || '—'}
+                        </strong>
                       </div>
                       <div class="meta-item">
                         <span>Address</span>
-                        <strong>{infoData().premises_address || '—'}</strong>
+                        <strong>
+                          {publicStatus() === 'overdue'
+                            ? maskValue(infoData().premises_address || '')
+                            : infoData().premises_address || '—'}
+                        </strong>
                       </div>
                       <div class="meta-item">
                         <span>Updated</span>
@@ -673,7 +723,7 @@ export default function App() {
             type="button"
             class="link-btn"
             onClick={() => {
-              window.history.replaceState({}, '', window.location.pathname);
+              window.history.replaceState({}, '', getAppBasePath());
               setMode('owner');
             }}
           >
@@ -723,6 +773,13 @@ export default function App() {
         </Show>
 
         <Show when={isSignedIn()}>
+          <Show when={ownerStatus() !== 'active'}>
+            <div class="banner warn no-print">
+              {ownerStatus() === 'suspended'
+                ? 'Your listing is currently suspended. Updates are disabled until reactivated.'
+                : 'Subscription renewal is overdue. Save & Publish is paused and some public details are hidden.'}
+            </div>
+          </Show>
           <div class="action-bar no-print">
             <div class="muted">
               {info().pharmacy_name || 'Your pharmacy'}
@@ -734,7 +791,11 @@ export default function App() {
                   Enable Public View
                 </button>
               </Show>
-              <button class="btn primary" disabled={busy()} onClick={() => void handleSave()}>
+              <button
+                class="btn primary"
+                disabled={busy() || ownerStatus() !== 'active'}
+                onClick={() => void handleSave()}
+              >
                 {busy() ? 'Publishing…' : 'Save & Publish'}
               </button>
               <button class="btn" onClick={handleSignOut}>Sign out</button>

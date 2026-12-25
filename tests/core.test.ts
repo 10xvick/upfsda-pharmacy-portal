@@ -10,7 +10,14 @@ import {
   STOCK_TAB,
 } from '../src/googleApi.ts';
 import { detectHeaderRow, parseOcrBillLines } from '../src/importers.ts';
-import { buildPublicPharmacyUrl, isValidUsername, normalizeUsername } from '../src/registry.ts';
+import {
+  buildPublicPharmacyUrl,
+  extractUsernameFromPath,
+  isValidUsername,
+  maskValue,
+  normalizeStatus,
+  normalizeUsername,
+} from '../src/registry.ts';
 import {
   autoMapHeaders,
   extractSheetId,
@@ -120,11 +127,28 @@ assert.equal(normalizeUsername('  Sharma Medical Store!  '), 'sharma-medical-sto
 assert.equal(isValidUsername('sharma-medical'), true);
 assert.equal(isValidUsername('ab'), false);
 
-// 11. Dynamic base URL QR link builder (username-only, no raw sheetId bypass)
+// 11. Clean path-based QR URL builder (no ?u= needed, works on root & subpath)
 assert.equal(
-  buildPublicPharmacyUrl({ username: 'Sharma Medical', baseUrl: 'https://mycustomdomain.in/rx/' }),
-  'https://mycustomdomain.in/rx/?u=sharma-medical',
+  buildPublicPharmacyUrl({ username: 'Jyoti Pharma', origin: 'https://upfsda.10xvick.workers.dev', basePath: '/' }),
+  'https://upfsda.10xvick.workers.dev/jyoti-pharma',
 );
-assert.equal(buildPublicPharmacyUrl({ username: '', baseUrl: 'https://mycustomdomain.in/rx/' }), '');
+assert.equal(
+  buildPublicPharmacyUrl({
+    username: 'jyotipharma',
+    origin: 'https://10xvick.github.io',
+    basePath: '/upfsda-pharmacy-portal/',
+  }),
+  'https://10xvick.github.io/upfsda-pharmacy-portal/jyotipharma',
+);
+assert.equal(buildPublicPharmacyUrl({ username: '', origin: 'https://example.com', basePath: '/' }), '');
 
-console.log('ALL TESTS PASSED (11/11)');
+// 12. Clean path username extraction + status + masking
+assert.equal(extractUsernameFromPath('/jyotipharma', '/'), 'jyotipharma');
+assert.equal(extractUsernameFromPath('/upfsda-pharmacy-portal/jyotipharma', '/upfsda-pharmacy-portal/'), 'jyotipharma');
+assert.equal(extractUsernameFromPath('/upfsda-pharmacy-portal/', '/upfsda-pharmacy-portal/'), null);
+assert.equal(normalizeStatus('overdue'), 'overdue');
+assert.equal(normalizeStatus('suspended'), 'suspended');
+assert.equal(normalizeStatus(''), 'active');
+assert.equal(maskValue('UP-LKO-2024-11982'), 'UP••••••••82');
+
+console.log('ALL TESTS PASSED (12/12)');

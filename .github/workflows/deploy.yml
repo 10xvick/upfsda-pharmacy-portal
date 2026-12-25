@@ -28,6 +28,8 @@ jobs:
       - run: npm run build
         env:
           VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          VITE_REGISTRY_SHEET_ID: ${{ vars.VITE_REGISTRY_SHEET_ID }}
+          VITE_REGISTRY_WEBAPP_URL: ${{ vars.VITE_REGISTRY_WEBAPP_URL }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

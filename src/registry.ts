@@ -1,0 +1,83 @@
+import { stripGvizJsonp } from './utils.ts';
+
+const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+export const REGISTRY_SHEET_ID = (env.VITE_REGISTRY_SHEET_ID ?? '').trim();
+export const REGISTRY_WEBAPP_URL = (env.VITE_REGISTRY_WEBAPP_URL ?? '').trim();
+export const REGISTRY_TAB = 'Registry';
+
+export function normalizeUsername(raw: string): string {
+  return raw
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+}
+
+export function isValidUsername(username: string): boolean {
+  return /^[a-z0-9][a-z0-9-]{2,39}$/.test(username);
+}
+
+export async function lookupSheetIdByUsername(username: string, registrySheetId = REGISTRY_SHEET_ID): Promise<string | null> {
+  const clean = normalizeUsername(username);
+  if (!clean || !registrySheetId) return null;
+
+  const url = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(registrySheetId)}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(REGISTRY_TAB)}`;
+  const res = await fetch(url);
+  if (res.status === 429) {
+    throw new Error('This page is temporarily busy. Please try again in a few seconds.');
+  }
+  if (!res.ok) {
+    throw new Error('Unable to look up this pharmacy right now.');
+  }
+  const text = await res.text();
+  const payload = stripGvizJsonp(text);
+  const table = payload.table as { rows?: { c?: ({ v?: string | number | null } | null)[] }[] } | undefined;
+  for (const row of table?.rows ?? []) {
+    const u = String(row.c?.[0]?.v ?? '').toLowerCase().trim();
+    const id = String(row.c?.[1]?.v ?? '').trim();
+    if (u === clean && id) return id;
+  }
+  return null;
+}
+
+export async function registerUsername(
+  username: string,
+  sheetId: string,
+  webAppUrl = REGISTRY_WEBAPP_URL,
+): Promise<{ ok: true; username: string } | { ok: false; message: string }> {
+  const clean = normalizeUsername(username);
+  if (!isValidUsername(clean)) {
+    return { ok: false, message: 'Use 3–40 letters, numbers, or hyphens (e.g. sharma-medical).' };
+  }
+  if (!webAppUrl) {
+    return { ok: false, message: 'Custom web addresses are not enabled yet.' };
+  }
+
+  try {
+    const res = await fetch(webAppUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ username: clean, sheetId }),
+    });
+    if (res.status === 429) {
+      return { ok: false, message: 'Registration is busy right now. Please try again in a minute.' };
+    }
+    const data = (await res.json()) as { ok?: boolean; error?: string; username?: string };
+    if (!data.ok) {
+      return { ok: false, message: data.error || 'Could not claim this name. Please try again shortly.' };
+    }
+    return { ok: true, username: data.username || clean };
+  } catch {
+    return { ok: false, message: 'Registration is temporarily busy. Please try again later.' };
+  }
+}
+
+export function buildPublicPharmacyUrl(options: { username?: string; sheetId: string; baseUrl?: string }): string {
+  const base = options.baseUrl ?? `${window.location.origin}${window.location.pathname}`;
+  const cleanBase = base.split('?')[0].split('#')[0];
+  if (options.username && REGISTRY_SHEET_ID) {
+    return `${cleanBase}?u=${encodeURIComponent(normalizeUsername(options.username))}`;
+  }
+  return `${cleanBase}?id=${encodeURIComponent(options.sheetId)}`;
+}

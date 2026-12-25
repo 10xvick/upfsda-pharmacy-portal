@@ -2,24 +2,26 @@ import { createEffect, createMemo, createSignal, For, onMount, Show } from 'soli
 import Papa from 'papaparse';
 import QRCode from 'qrcode';
 import {
-  checkPublicSharingStatus,
   createPortalSpreadsheet,
-  DRIVE_FILE_SCOPE,
   findPortalSpreadsheet,
-  INFO_TAB,
-  isGisLoaded,
   loadPortalDataAuthenticated,
   requestGoogleAccessToken,
   savePortalData,
   setPublicReaderPermission,
-  SPREADSHEET_TITLE,
-  STOCK_TAB,
 } from './googleApi';
 import { detectHeaderRow, parseSpreadsheetFile, runBillImageOcr } from './importers';
 import { compressPhotoToDataUrl } from './photo';
+import {
+  buildPublicPharmacyUrl,
+  isValidUsername,
+  lookupSheetIdByUsername,
+  normalizeUsername,
+  registerUsername,
+  REGISTRY_SHEET_ID,
+  REGISTRY_WEBAPP_URL,
+} from './registry';
 import { fetchPublicSheetData } from './sheets';
 import {
-  MAX_DATA_URL_LENGTH,
   STOCK_COLUMNS,
   type PharmacyInfo,
   type StockColumnKey,
@@ -27,10 +29,11 @@ import {
 } from './types';
 import { autoMapHeaders, extractSheetId, mapCsvRows } from './utils';
 
-type RoleView = 'client' | 'public' | 'qr' | 'admin';
+type OwnerTab = 'profile' | 'stock' | 'qr';
 
 const MAPPING_STORAGE_KEY = 'upfsda_csv_mapping_v1';
 const THEME_STORAGE_KEY = 'upfsda_theme';
+const USERNAME_STORAGE_KEY = 'upfsda_username_v1';
 const GOOGLE_CLIENT_ID = ((import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined) ?? '').trim();
 
 function getInitialTheme(): 'light' | 'dark' {
@@ -58,42 +61,52 @@ const EMPTY_PHARMACY: PharmacyInfo = {
 };
 
 function formatDate(iso: string): string {
-  if (!iso) return 'Not saved yet';
+  if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
 export default function App() {
-  const [role, setRole] = createSignal<RoleView>('client');
+  const [mode, setMode] = createSignal<'public' | 'owner'>('owner');
+  const [ownerTab, setOwnerTab] = createSignal<OwnerTab>('profile');
   const [theme, setTheme] = createSignal<'light' | 'dark'>(getInitialTheme());
 
-  // OAuth session state
+  // Auth & Sheet state
   const [accessToken, setAccessToken] = createSignal('');
   const [tokenExpiresAt, setTokenExpiresAt] = createSignal(0);
   const [sheetId, setSheetId] = createSignal('');
   const [dirty, setDirty] = createSignal(false);
-  const [isPublicShared, setIsPublicShared] = createSignal<boolean | null>(null);
+  const [sharingWarning, setSharingWarning] = createSignal(false);
 
-  // Public viewer state (reads strictly via gviz/tq, zero auth)
-  const [publicSheetInput, setPublicSheetInput] = createSignal('');
-  const [publicSheetId, setPublicSheetId] = createSignal('');
+  // Optional custom username
+  const [claimedUsername, setClaimedUsername] = createSignal(
+    (() => {
+      try {
+        return localStorage.getItem(USERNAME_STORAGE_KEY) ?? '';
+      } catch {
+        return '';
+      }
+    })(),
+  );
+  const [usernameDraft, setUsernameDraft] = createSignal('');
+
+  // Public storefront state
+  const [publicLoading, setPublicLoading] = createSignal(false);
+  const [publicError, setPublicError] = createSignal('');
   const [publicInfo, setPublicInfo] = createSignal<PharmacyInfo | null>(null);
   const [publicStock, setPublicStock] = createSignal<StockItem[]>([]);
-  const [publicFromCache, setPublicFromCache] = createSignal(false);
   const [publicSearch, setPublicSearch] = createSignal('');
   const [publicFilter, setPublicFilter] = createSignal<'all' | 'in' | 'out'>('all');
 
-  // Client editor state (synced with real Google Sheet via Sheets API)
+  // Owner editor state
   const [info, setInfo] = createSignal<PharmacyInfo>({ ...EMPTY_PHARMACY });
   const [stock, setStock] = createSignal<StockItem[]>([]);
-
-  // Feedback
   const [busy, setBusy] = createSignal(false);
-  const [statusMsg, setStatusMsg] = createSignal('');
+  const [notice, setNotice] = createSignal('');
   const [errorMsg, setErrorMsg] = createSignal('');
 
-  // Add row form
+  // Add item form
   const [newRow, setNewRow] = createSignal<StockItem>({
     manufacturer_name: '',
     brand_name: '',
@@ -103,7 +116,7 @@ export default function App() {
     stock_status: 'In Stock',
   });
 
-  // Spreadsheet & OCR bill importer state
+  // File importer state
   const [csvHeaders, setCsvHeaders] = createSignal<string[]>([]);
   const [csvRows, setCsvRows] = createSignal<string[][]>([]);
   const [csvMapping, setCsvMapping] = createSignal<Record<StockColumnKey, number>>({
@@ -115,21 +128,21 @@ export default function App() {
     stock_status: -1,
   });
   const [ocrProgress, setOcrProgress] = createSignal<number | null>(null);
-  const [ocrRawText, setOcrRawText] = createSignal('');
   const [ocrReviewItems, setOcrReviewItems] = createSignal<StockItem[]>([]);
 
-  // QR poster
+  // Dynamic QR poster
   const [qrDataUrl, setQrDataUrl] = createSignal('');
-
-  const origin = () => window.location.origin;
-  const activeShareSheetId = createMemo(() => sheetId() || publicSheetId());
-  const publicPortalUrl = createMemo(() => {
-    const base = window.location.href.split('?')[0].split('#')[0];
-    const id = activeShareSheetId();
-    return id ? `${base}?id=${encodeURIComponent(id)}` : base;
-  });
-
   const isSignedIn = createMemo(() => Boolean(accessToken()) && Date.now() < tokenExpiresAt());
+  const registryEnabled = Boolean(REGISTRY_SHEET_ID && REGISTRY_WEBAPP_URL);
+
+  const shareUrl = createMemo(() => {
+    const id = sheetId();
+    if (!id) return '';
+    return buildPublicPharmacyUrl({
+      sheetId: id,
+      username: claimedUsername() || undefined,
+    });
+  });
 
   const filteredPublicStock = createMemo(() => {
     const q = publicSearch().trim().toLowerCase();
@@ -148,52 +161,6 @@ export default function App() {
     });
   });
 
-  function clearMessages() {
-    setStatusMsg('');
-    setErrorMsg('');
-  }
-
-  async function loadPublicById(id: string, bypassCache = false) {
-    setBusy(true);
-    clearMessages();
-    try {
-      if (bypassCache) {
-        try {
-          sessionStorage.removeItem(`upfsda_sheet_${id}`);
-        } catch {
-          // ignore
-        }
-      }
-      const res = await fetchPublicSheetData(id);
-      setPublicSheetId(id);
-      setPublicInfo(res.info);
-      setPublicStock(res.stock);
-      setPublicFromCache(res.fromCache);
-      setStatusMsg(
-        `Public gviz/tq read succeeded (${res.stock.length} items${res.fromCache ? ', served from 60s cache' : ', live'}).`,
-      );
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to fetch public Google Sheet.');
-      setPublicInfo(null);
-      setPublicStock([]);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  onMount(() => {
-    const params = new URLSearchParams(window.location.search);
-    const idParam = params.get('id');
-    if (idParam) {
-      const clean = extractSheetId(idParam);
-      if (clean) {
-        setPublicSheetInput(clean);
-        setRole('public');
-        void loadPublicById(clean);
-      }
-    }
-  });
-
   createEffect(() => {
     const current = theme();
     document.documentElement.setAttribute('data-theme', current);
@@ -204,20 +171,72 @@ export default function App() {
     }
   });
 
-  function toggleTheme() {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  }
-
   createEffect(() => {
-    const url = publicPortalUrl();
-    if (!url) return;
-    void QRCode.toDataURL(url, { width: 440, margin: 2, errorCorrectionLevel: 'M' }).then(setQrDataUrl);
+    const url = shareUrl();
+    if (!url) {
+      setQrDataUrl('');
+      return;
+    }
+    void QRCode.toDataURL(url, { width: 520, margin: 2, errorCorrectionLevel: 'M' }).then(setQrDataUrl);
   });
 
-  async function signInWithGoogle() {
-    clearMessages();
+  function clearAlerts() {
+    setNotice('');
+    setErrorMsg('');
+  }
+
+  async function loadPublicById(id: string) {
+    setPublicLoading(true);
+    setPublicError('');
+    try {
+      const res = await fetchPublicSheetData(id);
+      setPublicInfo(res.info);
+      setPublicStock(res.stock);
+    } catch {
+      setPublicError('This pharmacy price list is temporarily unavailable. Please try again in a moment.');
+      setPublicInfo(null);
+      setPublicStock([]);
+    } finally {
+      setPublicLoading(false);
+    }
+  }
+
+  onMount(async () => {
+    const params = new URLSearchParams(window.location.search);
+    const idParam = params.get('id');
+    const userParam = params.get('u');
+
+    if (userParam && REGISTRY_SHEET_ID) {
+      setMode('public');
+      setPublicLoading(true);
+      try {
+        const resolved = await lookupSheetIdByUsername(userParam);
+        if (!resolved) {
+          setPublicError('Pharmacy not found. Please check the link or scan the counter QR code again.');
+          setPublicLoading(false);
+          return;
+        }
+        await loadPublicById(resolved);
+      } catch {
+        setPublicError('This page is busy right now. Please refresh in a few seconds.');
+        setPublicLoading(false);
+      }
+      return;
+    }
+
+    if (idParam) {
+      const clean = extractSheetId(idParam);
+      if (clean) {
+        setMode('public');
+        await loadPublicById(clean);
+      }
+    }
+  });
+
+  async function handleSignIn() {
+    clearAlerts();
     if (!GOOGLE_CLIENT_ID) {
-      setErrorMsg('VITE_GOOGLE_CLIENT_ID is missing from the build configuration.');
+      setErrorMsg('Sign-in is not configured for this deployment.');
       return;
     }
     setBusy(true);
@@ -229,27 +248,35 @@ export default function App() {
       const existing = await findPortalSpreadsheet(token);
       if (existing) {
         setSheetId(existing.id);
-        setPublicSheetInput(existing.id);
         const data = await loadPortalDataAuthenticated(token, existing.id);
         setInfo(data.info);
         setStock(data.stock);
         setDirty(false);
-        const shared = await checkPublicSharingStatus(token, existing.id).catch(() => null);
-        setIsPublicShared(shared);
-        setStatusMsg(`Signed in. Found existing sheet "${existing.name}" (${data.stock.length} items).`);
+        setNotice('Welcome back. Your pharmacy listing is loaded.');
       } else {
-        setSheetId('');
-        setIsPublicShared(null);
-        setStatusMsg(`Signed in. No "${SPREADSHEET_TITLE}" sheet found yet — click "Create My Portal Sheet".`);
+        const initial: PharmacyInfo = { ...EMPTY_PHARMACY, last_updated: new Date().toISOString() };
+        const createdId = await createPortalSpreadsheet(token, initial, []);
+        setSheetId(createdId);
+        setInfo(initial);
+        setStock([]);
+        setDirty(false);
+        setOwnerTab('profile');
+        setNotice('Account created. Fill in your pharmacy details and save to generate your QR code.');
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Google Sign-In failed.');
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('403') || msg.toLowerCase().includes('sharing')) {
+        setSharingWarning(true);
+        setErrorMsg('Your organization account restricts public sharing. Please use a personal Gmail account.');
+      } else {
+        setErrorMsg('Could not sign in with Google. Please try again.');
+      }
     } finally {
       setBusy(false);
     }
   }
 
-  function signOut() {
+  function handleSignOut() {
     const token = accessToken();
     if (token && window.google?.accounts?.oauth2?.revoke) {
       window.google.accounts.oauth2.revoke(token, () => {});
@@ -258,78 +285,70 @@ export default function App() {
     setTokenExpiresAt(0);
     setSheetId('');
     setDirty(false);
-    setIsPublicShared(null);
-    clearMessages();
-    setStatusMsg('Signed out.');
+    setSharingWarning(false);
+    clearAlerts();
   }
 
-  async function initializeNewSheet() {
-    clearMessages();
-    const token = accessToken();
-    if (!token) {
-      setErrorMsg('Sign in with Google first.');
-      return;
-    }
-    setBusy(true);
-    try {
-      const initialInfo: PharmacyInfo = {
-        ...info(),
-        pharmacy_name: info().pharmacy_name || 'New UP Pharmacy',
-        last_updated: new Date().toISOString(),
-      };
-      const newId = await createPortalSpreadsheet(token, initialInfo, stock());
-      setSheetId(newId);
-      setPublicSheetInput(newId);
-      setInfo(initialInfo);
-      setDirty(false);
-      setIsPublicShared(true);
-      setStatusMsg(`Created "${SPREADSHEET_TITLE}" (${newId}) and set sharing to Anyone with the link: Viewer.`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create Google Sheet.');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function saveChangesToSheet() {
-    clearMessages();
+  async function handleSave() {
+    clearAlerts();
     const token = accessToken();
     const id = sheetId();
-    if (!token || !id) {
-      setErrorMsg('Sign in and initialize your portal sheet before saving.');
-      return;
-    }
+    if (!token || !id) return;
+
     setBusy(true);
     try {
       const updatedInfo: PharmacyInfo = { ...info(), last_updated: new Date().toISOString() };
       await savePortalData(token, id, updatedInfo, stock());
       setInfo(updatedInfo);
       setDirty(false);
-      setStatusMsg(`Saved profile + ${stock().length} stock rows to Google Sheet. Opening your QR Poster…`);
-      setRole('qr');
+      setOwnerTab('qr');
+      setNotice('Published. Your QR code and public price list are now live.');
       window.scrollTo({ top: 0, behavior: 'smooth' });
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save to Google Sheet.');
+    } catch {
+      setErrorMsg('Could not save changes right now. Please try again in a moment.');
     } finally {
       setBusy(false);
     }
   }
 
-  async function repairPublicSharing() {
-    clearMessages();
-    const token = accessToken();
-    const id = sheetId();
-    if (!token || !id) return;
+  async function handleRetrySharing() {
+    clearAlerts();
+    if (!accessToken() || !sheetId()) return;
     setBusy(true);
     try {
-      await setPublicReaderPermission(token, id);
-      setIsPublicShared(true);
-      setStatusMsg('Applied "Anyone with the link: Viewer" permission.');
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update sharing permissions.');
+      await setPublicReaderPermission(accessToken(), sheetId());
+      setSharingWarning(false);
+      setNotice('Your listing is now publicly visible.');
+    } catch {
+      setErrorMsg('Public sharing is still blocked by your Google Workspace admin. Try a personal Gmail account.');
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleClaimUsername(e: Event) {
+    e.preventDefault();
+    clearAlerts();
+    const candidate = normalizeUsername(usernameDraft());
+    if (!isValidUsername(candidate)) {
+      setErrorMsg('Use 3–40 letters, numbers, or hyphens (for example: sharma-medical).');
+      return;
+    }
+    setBusy(true);
+    const result = await registerUsername(candidate, sheetId());
+    setBusy(false);
+    if (!result.ok) {
+      setErrorMsg(result.message);
+      return;
+    }
+    setClaimedUsername(result.username);
+    setUsernameDraft('');
+    try {
+      localStorage.setItem(USERNAME_STORAGE_KEY, result.username);
+    } catch {
+      // ignore
+    }
+    setNotice(`Your custom link is ready: ?u=${result.username}`);
   }
 
   function updateInfo<K extends keyof PharmacyInfo>(key: K, value: PharmacyInfo[K]) {
@@ -341,23 +360,20 @@ export default function App() {
     const input = e.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
-    clearMessages();
+    clearAlerts();
     try {
-      const dataUrl = await compressPhotoToDataUrl(file, MAX_DATA_URL_LENGTH);
+      const dataUrl = await compressPhotoToDataUrl(file);
       updateInfo('pharmacist_photo_url', dataUrl);
-      setStatusMsg(`Compressed photo to ${dataUrl.length.toLocaleString()} chars (≤ 50k cell limit). Click Save.`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Photo compression failed.');
+      setNotice('Photo updated. Remember to click Save & Publish.');
+    } catch {
+      setErrorMsg('Please choose a smaller or clearer image.');
     }
   }
 
   function addMedicineRow(e: Event) {
     e.preventDefault();
     const row = newRow();
-    if (!row.brand_name.trim()) {
-      setErrorMsg('Brand name is required.');
-      return;
-    }
+    if (!row.brand_name.trim()) return;
     setStock((prev) => [{ ...row }, ...prev]);
     setDirty(true);
     setNewRow({
@@ -368,8 +384,6 @@ export default function App() {
       ptc: 0,
       stock_status: 'In Stock',
     });
-    setErrorMsg('');
-    setStatusMsg(`Added "${row.brand_name}" locally. Click "Save to Google Sheet" to persist.`);
   }
 
   function removeRow(index: number) {
@@ -377,7 +391,7 @@ export default function App() {
     setDirty(true);
   }
 
-  function applyHeadersAndRows(headers: string[], rows: string[][], sourceLabel: string) {
+  function applyHeadersAndRows(headers: string[], rows: string[][]) {
     const auto = autoMapHeaders(headers);
     try {
       const saved = localStorage.getItem(MAPPING_STORAGE_KEY);
@@ -396,15 +410,14 @@ export default function App() {
     setCsvHeaders(headers);
     setCsvRows(rows);
     setCsvMapping(auto);
-    setStatusMsg(`Loaded ${sourceLabel}: ${headers.length} columns, ${rows.length} rows. Verify mapping below.`);
+    setNotice(`Found ${rows.length} rows. Confirm the column matches below and import.`);
   }
 
-  async function handleUniversalBillUpload(e: Event) {
+  async function handleBillUpload(e: Event) {
     const input = e.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
-    clearMessages();
-    setOcrRawText('');
+    clearAlerts();
     setOcrReviewItems([]);
 
     const lower = file.name.toLowerCase();
@@ -412,61 +425,38 @@ export default function App() {
     const isSpreadsheet = /\.(xlsx|xls|ods|tsv)$/.test(lower);
 
     try {
+      setBusy(true);
       if (isImage) {
-        setBusy(true);
         setOcrProgress(0);
-        const { rawText, items } = await runBillImageOcr(file, (pct) => setOcrProgress(pct));
-        setOcrRawText(rawText);
-        setOcrReviewItems(items);
+        const { items } = await runBillImageOcr(file, (pct) => setOcrProgress(pct));
         setOcrProgress(null);
-        setStatusMsg(
-          items.length
-            ? `OCR extracted ${items.length} candidate rows. Verify PTR/PTC carefully before staging.`
-            : 'OCR finished, but no clean price lines were auto-detected. Check raw text below.',
-        );
+        setOcrReviewItems(items);
+        if (!items.length) {
+          setErrorMsg('No clear medicine lines were found in that photo. Try a sharper, well-lit image.');
+        } else {
+          setNotice(`Scanned ${items.length} items. Review prices carefully before adding.`);
+        }
       } else if (isSpreadsheet) {
-        setBusy(true);
         const parsed = await parseSpreadsheetFile(file);
-        applyHeadersAndRows(parsed.headers, parsed.rows, parsed.label);
+        applyHeadersAndRows(parsed.headers, parsed.rows);
       } else {
         const text = await file.text();
         const result = Papa.parse<string[]>(text, { skipEmptyLines: true });
         if (result.data.length < 2) {
-          setErrorMsg('File needs a header row and at least one data row.');
+          setErrorMsg('This file appears to be empty.');
           return;
         }
         const cleaned = result.data.map((r) => r.map((c) => String(c ?? '').trim()));
         const headerIdx = detectHeaderRow(cleaned);
-        applyHeadersAndRows(
-          cleaned[headerIdx],
-          cleaned.slice(headerIdx + 1),
-          `${file.name} (header row ${headerIdx + 1})`,
-        );
+        applyHeadersAndRows(cleaned[headerIdx], cleaned.slice(headerIdx + 1));
       }
-    } catch (err) {
+    } catch {
       setOcrProgress(null);
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to parse uploaded file.');
+      setErrorMsg('Could not read that file. Please try another Excel, CSV, or image file.');
     } finally {
       setBusy(false);
       input.value = '';
     }
-  }
-
-  function updateOcrItem<K extends keyof StockItem>(index: number, key: K, value: StockItem[K]) {
-    setOcrReviewItems((prev) => prev.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
-  }
-
-  function stageOcrItems() {
-    const items = ocrReviewItems().filter((r) => r.brand_name.trim().length > 0);
-    if (!items.length) {
-      setErrorMsg('No OCR rows to stage.');
-      return;
-    }
-    setStock((prev) => [...items, ...prev]);
-    setDirty(true);
-    setOcrReviewItems([]);
-    setOcrRawText('');
-    setStatusMsg(`Staged ${items.length} OCR rows. Click "Save to Google Sheet" to persist.`);
   }
 
   function applyCsvImport() {
@@ -474,7 +464,7 @@ export default function App() {
     const headers = csvHeaders();
     const imported = mapCsvRows(csvRows(), mapping);
     if (!imported.length) {
-      setErrorMsg('No valid rows found in CSV.');
+      setErrorMsg('No valid medicine rows found.');
       return;
     }
     try {
@@ -490,17 +480,20 @@ export default function App() {
     setDirty(true);
     setCsvHeaders([]);
     setCsvRows([]);
-    setStatusMsg(`Staged ${imported.length} rows from CSV. Click "Save to Google Sheet" to persist.`);
+    setNotice(`Added ${imported.length} medicines. Click Save & Publish to update your live page.`);
   }
 
-  function openPublicFromInput(e: Event) {
-    e.preventDefault();
-    const clean = extractSheetId(publicSheetInput());
-    if (!clean) {
-      setErrorMsg('Enter a valid Google Sheet URL or Sheet ID.');
-      return;
-    }
-    void loadPublicById(clean, true);
+  function updateOcrItem<K extends keyof StockItem>(index: number, key: K, value: StockItem[K]) {
+    setOcrReviewItems((prev) => prev.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
+  }
+
+  function stageOcrItems() {
+    const items = ocrReviewItems().filter((r) => r.brand_name.trim().length > 0);
+    if (!items.length) return;
+    setStock((prev) => [...items, ...prev]);
+    setDirty(true);
+    setOcrReviewItems([]);
+    setNotice(`Added ${items.length} scanned items. Click Save & Publish to update your live page.`);
   }
 
   return (
@@ -509,111 +502,250 @@ export default function App() {
         <div class="brand">
           <div class="brand-badge">Rx</div>
           <div>
-            <h1>UPFSDA Pharmacy Portal</h1>
-            <p>Zero-Backend Google Drive + Sheets (End-to-End)</p>
+            <h1>UP Pharmacy Directory</h1>
+            <p>Verified stock &amp; pricing portal</p>
           </div>
         </div>
+
         <div class="header-actions">
-          <nav class="tabs" aria-label="Role views">
-            <button class={`tab ${role() === 'client' ? 'active' : ''}`} onClick={() => setRole('client')}>
-              Client
-            </button>
-            <button class={`tab ${role() === 'public' ? 'active' : ''}`} onClick={() => setRole('public')}>
-              Public
-            </button>
-            <button class={`tab ${role() === 'qr' ? 'active' : ''}`} onClick={() => setRole('qr')}>
-              QR Poster
-            </button>
-            <button class={`tab ${role() === 'admin' ? 'active' : ''}`} onClick={() => setRole('admin')}>
-              Admin
-            </button>
-          </nav>
+          <Show when={mode() === 'owner' && isSignedIn()}>
+            <nav class="tabs" aria-label="Dashboard sections">
+              <button
+                class={`tab ${ownerTab() === 'profile' ? 'active' : ''}`}
+                onClick={() => setOwnerTab('profile')}
+              >
+                Profile
+              </button>
+              <button
+                class={`tab ${ownerTab() === 'stock' ? 'active' : ''}`}
+                onClick={() => setOwnerTab('stock')}
+              >
+                Stock ({stock().length})
+              </button>
+              <button
+                class={`tab ${ownerTab() === 'qr' ? 'active' : ''}`}
+                onClick={() => setOwnerTab('qr')}
+              >
+                QR Poster
+              </button>
+            </nav>
+          </Show>
           <button
             type="button"
             class="btn theme-toggle"
             aria-label={theme() === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            title={theme() === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            onClick={toggleTheme}
+            onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
           >
             {theme() === 'dark' ? 'Light' : 'Dark'}
           </button>
         </div>
       </header>
 
-      <Show when={errorMsg()}>
-        <div class="banner error no-print">{errorMsg()}</div>
-      </Show>
-      <Show when={statusMsg()}>
-        <div class="banner ok no-print">{statusMsg()}</div>
+      {/* ==================== PUBLIC STOREFRONT ==================== */}
+      <Show when={mode() === 'public'}>
+        <Show when={publicLoading()}>
+          <section class="card center-state">Loading pharmacy details…</section>
+        </Show>
+
+        <Show when={!publicLoading() && publicError()}>
+          <section class="card center-state">
+            <p class="error-text">{publicError()}</p>
+          </section>
+        </Show>
+
+        <Show when={!publicLoading() && publicInfo()}>
+          {(infoData) => (
+            <>
+              <section class="card">
+                <div class="profile-grid">
+                  <Show
+                    when={infoData().pharmacist_photo_url}
+                    fallback={<div class="avatar">No Photo</div>}
+                  >
+                    <img class="avatar" src={infoData().pharmacist_photo_url} alt={infoData().pharmacist_name} />
+                  </Show>
+                  <div>
+                    <div class="profile-title">
+                      <h2>{infoData().pharmacy_name || 'Pharmacy'}</h2>
+                      <span class="pill">{infoData().pharmacy_type} Pharmacy</span>
+                    </div>
+                    <div class="meta-grid">
+                      <div class="meta-item">
+                        <span>Drug License</span>
+                        <strong>{infoData().license_number || '—'}</strong>
+                      </div>
+                      <div class="meta-item">
+                        <span>Licensee</span>
+                        <strong>{infoData().licensee_name || '—'}</strong>
+                      </div>
+                      <div class="meta-item">
+                        <span>Pharmacist</span>
+                        <strong>{infoData().pharmacist_name || '—'}</strong>
+                      </div>
+                      <div class="meta-item">
+                        <span>Registration No.</span>
+                        <strong>{infoData().pharmacist_reg_no || '—'}</strong>
+                      </div>
+                      <div class="meta-item">
+                        <span>Address</span>
+                        <strong>{infoData().premises_address || '—'}</strong>
+                      </div>
+                      <div class="meta-item">
+                        <span>Updated</span>
+                        <strong>{formatDate(infoData().last_updated)}</strong>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="card">
+                <div class="controls">
+                  <input
+                    type="search"
+                    placeholder="Search medicine name, salt, or manufacturer"
+                    value={publicSearch()}
+                    onInput={(e) => setPublicSearch(e.currentTarget.value)}
+                  />
+                  <select
+                    aria-label="Filter stock"
+                    value={publicFilter()}
+                    onChange={(e) => setPublicFilter(e.currentTarget.value as 'all' | 'in' | 'out')}
+                  >
+                    <option value="all">All ({publicStock().length})</option>
+                    <option value="in">In Stock</option>
+                    <option value="out">Out of Stock</option>
+                  </select>
+                </div>
+
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Medicine</th>
+                        <th>Salt / Generic</th>
+                        <th>Manufacturer</th>
+                        <Show when={infoData().pharmacy_type === 'Hospital'}>
+                          <th class="num">PTR</th>
+                        </Show>
+                        <th class="num">Price (PTC)</th>
+                        <th>Availability</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={filteredPublicStock()}>
+                        {(item) => {
+                          const isOut = () => item.stock_status.toLowerCase().includes('out');
+                          return (
+                            <tr>
+                              <td><strong>{item.brand_name}</strong></td>
+                              <td>{item.generic_name}</td>
+                              <td>{item.manufacturer_name}</td>
+                              <Show when={infoData().pharmacy_type === 'Hospital'}>
+                                <td class="num">₹{item.ptr.toFixed(2)}</td>
+                              </Show>
+                              <td class="num">₹{item.ptc.toFixed(2)}</td>
+                              <td>
+                                <span class={`pill ${isOut() ? 'out' : ''}`}>{item.stock_status}</span>
+                              </td>
+                            </tr>
+                          );
+                        }}
+                      </For>
+                    </tbody>
+                  </table>
+                  <Show when={filteredPublicStock().length === 0}>
+                    <p class="muted center-state">No medicines match your search.</p>
+                  </Show>
+                </div>
+              </section>
+            </>
+          )}
+        </Show>
+
+        <footer class="footer no-print">
+          <span>UPFSDA Compliance Display</span>
+          <button
+            type="button"
+            class="link-btn"
+            onClick={() => {
+              window.history.replaceState({}, '', window.location.pathname);
+              setMode('owner');
+            }}
+          >
+            Pharmacy owner sign in
+          </button>
+        </footer>
       </Show>
 
-      {/* ==================== CLIENT VIEW ==================== */}
-      <Show when={role() === 'client'}>
+      {/* ==================== OWNER PORTAL ==================== */}
+      <Show when={mode() === 'owner'}>
+        <Show when={errorMsg()}>
+          <div class="banner error no-print">{errorMsg()}</div>
+        </Show>
+        <Show when={notice()}>
+          <div class="banner ok no-print">{notice()}</div>
+        </Show>
+
         <Show when={!isSignedIn()}>
-          <section class="card">
-            <h2 style={{ margin: '0 0 8px' }}>Pharmacy Owner Sign-In</h2>
-            <p class="muted" style={{ margin: '0 0 14px' }}>
-              Signs in with Google using <code>{DRIVE_FILE_SCOPE}</code> to create or load your isolated{' '}
-              <code>{SPREADSHEET_TITLE}</code> spreadsheet inside your own Google Drive.
+          <section class="hero card">
+            <h2>Publish your pharmacy stock &amp; pricing QR code in minutes.</h2>
+            <p class="muted">
+              Create your UPFSDA-compliant public price list and printable counter QR poster. Your data stays in
+              your own Google account—free forever, with no monthly hosting fees.
             </p>
-            <div class="row-inline">
-              <button class="btn primary" disabled={busy()} onClick={() => void signInWithGoogle()}>
-                {busy() ? 'Connecting…' : 'Sign in with Google'}
-              </button>
+            <button class="btn primary lg" disabled={busy()} onClick={() => void handleSignIn()}>
+              {busy() ? 'Signing in…' : 'Continue with Google'}
+            </button>
+
+            <div class="steps-grid">
+              <div class="step">
+                <span class="step-num">1</span>
+                <strong>Add license &amp; pharmacist</strong>
+                <p class="muted">Enter your pharmacy details and passport photo once.</p>
+              </div>
+              <div class="step">
+                <span class="step-num">2</span>
+                <strong>Upload stock &amp; prices</strong>
+                <p class="muted">Import Excel, CSV, or scan a distributor bill photo.</p>
+              </div>
+              <div class="step">
+                <span class="step-num">3</span>
+                <strong>Print your counter QR</strong>
+                <p class="muted">Customers and inspectors view live prices without logging in.</p>
+              </div>
             </div>
           </section>
         </Show>
 
         <Show when={isSignedIn()}>
-          <section class="card">
-            <div class="row-inline" style={{ 'justify-content': 'space-between' }}>
-              <div>
-                <strong>Signed in</strong>
-                <div class="muted">
-                  Sheet ID: <code>{sheetId() || 'Not created yet'}</code>
-                  <Show when={isPublicShared() === true}> &bull; Publicly readable</Show>
-                  <Show when={isPublicShared() === false}> &bull; NOT publicly shared</Show>
-                </div>
-              </div>
-              <div class="row-inline">
-                <Show when={!sheetId()}>
-                  <button class="btn primary" disabled={busy()} onClick={() => void initializeNewSheet()}>
-                    Create My Portal Sheet
-                  </button>
-                </Show>
-                <Show when={sheetId()}>
-                  <button class="btn primary" disabled={busy()} onClick={() => void saveChangesToSheet()}>
-                    {dirty() ? 'Save Changes to Sheet *' : 'Save to Google Sheet'}
-                  </button>
-                  <button class="btn" onClick={() => setRole('qr')}>
-                    View QR Poster
-                  </button>
-                  <button
-                    class="btn"
-                    onClick={() => {
-                      setPublicSheetInput(sheetId());
-                      setRole('public');
-                      void loadPublicById(sheetId(), true);
-                    }}
-                  >
-                    Open Public View
-                  </button>
-                </Show>
-                <button class="btn" onClick={signOut}>
-                  Sign Out
-                </button>
-              </div>
+          <div class="action-bar no-print">
+            <div class="muted">
+              {info().pharmacy_name || 'Your pharmacy'}
+              <Show when={dirty()}> &bull; <strong>Unsaved changes</strong></Show>
             </div>
-          </section>
+            <div class="row-inline">
+              <Show when={sharingWarning()}>
+                <button class="btn" disabled={busy()} onClick={() => void handleRetrySharing()}>
+                  Enable Public View
+                </button>
+              </Show>
+              <button class="btn primary" disabled={busy()} onClick={() => void handleSave()}>
+                {busy() ? 'Publishing…' : 'Save & Publish'}
+              </button>
+              <button class="btn" onClick={handleSignOut}>Sign out</button>
+            </div>
+          </div>
 
-          <Show when={sheetId()}>
+          <Show when={ownerTab() === 'profile'}>
             <section class="card">
-              <h3 style={{ margin: '0 0 12px' }}>Tab 1: {INFO_TAB}</h3>
+              <h3 class="section-title">Pharmacy &amp; Pharmacist Details</h3>
               <div class="form-grid">
                 <div class="field">
                   <label>Pharmacy Name</label>
                   <input
                     type="text"
+                    placeholder="e.g. Jeevan Jyoti Hospital Pharmacy"
                     value={info().pharmacy_name}
                     onInput={(e) => updateInfo('pharmacy_name', e.currentTarget.value)}
                   />
@@ -624,14 +756,15 @@ export default function App() {
                     value={info().pharmacy_type}
                     onChange={(e) => updateInfo('pharmacy_type', e.currentTarget.value as 'Hospital' | 'Retail')}
                   >
-                    <option value="Hospital">Hospital (shows PTR)</option>
-                    <option value="Retail">Retail</option>
+                    <option value="Hospital">Hospital Pharmacy (shows PTR)</option>
+                    <option value="Retail">Retail Pharmacy</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label>License Number</label>
+                  <label>Drug License Number</label>
                   <input
                     type="text"
+                    placeholder="UP-LKO-2024-11982"
                     value={info().license_number}
                     onInput={(e) => updateInfo('license_number', e.currentTarget.value)}
                   />
@@ -653,14 +786,15 @@ export default function App() {
                   />
                 </div>
                 <div class="field">
-                  <label>Pharmacist Reg. No.</label>
+                  <label>Pharmacist Registration Number</label>
                   <input
                     type="text"
+                    placeholder="UPPC-45892"
                     value={info().pharmacist_reg_no}
                     onInput={(e) => updateInfo('pharmacist_reg_no', e.currentTarget.value)}
                   />
                 </div>
-                <div class="field" style={{ 'grid-column': '1 / -1' }}>
+                <div class="field full">
                   <label>Premises Address</label>
                   <input
                     type="text"
@@ -668,64 +802,54 @@ export default function App() {
                     onInput={(e) => updateInfo('premises_address', e.currentTarget.value)}
                   />
                 </div>
-                <div class="field" style={{ 'grid-column': '1 / -1' }}>
-                  <label>
-                    Pharmacist Photo (compressed data URL &le; {MAX_DATA_URL_LENGTH.toLocaleString()} chars)
-                  </label>
+                <div class="field full">
+                  <label>Pharmacist Passport Photo</label>
                   <div class="row-inline">
                     <input type="file" accept="image/*" onChange={handlePhotoUpload} />
                     <Show when={info().pharmacist_photo_url}>
-                      <img
-                        src={info().pharmacist_photo_url}
-                        alt="Preview"
-                        style={{ width: '48px', height: '56px', 'object-fit': 'cover', 'border-radius': '6px' }}
-                      />
-                      <span class="muted">
-                        {info().pharmacist_photo_url.length.toLocaleString()} chars
-                      </span>
+                      <img class="thumb" src={info().pharmacist_photo_url} alt="Pharmacist" />
                       <button type="button" class="btn" onClick={() => updateInfo('pharmacist_photo_url', '')}>
-                        Clear
+                        Remove
                       </button>
                     </Show>
                   </div>
                 </div>
               </div>
             </section>
+          </Show>
 
+          <Show when={ownerTab() === 'stock'}>
             <section class="card">
-              <h3 style={{ margin: '0 0 8px' }}>Universal Bill / Inventory Importer ({STOCK_TAB})</h3>
-              <p class="muted" style={{ margin: '0 0 10px' }}>
-                Accepts <strong>Excel</strong> (<code>.xlsx</code>, <code>.xls</code>, <code>.ods</code>),{' '}
-                <strong>CSV / TSV</strong> (Marg, Vyapar, Busy, Tally, GoFrugal), and{' '}
-                <strong>Bill Images</strong> (<code>.jpg</code>, <code>.png</code>, <code>.webp</code> via local in-browser OCR).
+              <h3 class="section-title">Import Stock List or Bill Photo</h3>
+              <p class="muted" style={{ margin: '0 0 12px' }}>
+                Upload an Excel file, CSV export from your billing software, or a photo of a bill.
               </p>
               <input
                 type="file"
-                accept=".csv,.tsv,.xlsx,.xls,.ods,text/csv,text/tab-separated-values,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,image/*"
+                accept=".csv,.tsv,.xlsx,.xls,.ods,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,image/*"
                 disabled={busy()}
-                onChange={(e) => void handleUniversalBillUpload(e)}
+                onChange={(e) => void handleBillUpload(e)}
               />
 
               <Show when={ocrProgress() !== null}>
                 <div class="banner warn" style={{ 'margin-top': '12px' }}>
-                  Running local OCR on bill image… {ocrProgress()}% (first run downloads ~15 MB English model).
+                  Reading bill photo… {ocrProgress()}%
                 </div>
               </Show>
 
               <Show when={ocrReviewItems().length > 0}>
                 <div class="banner warn" style={{ 'margin-top': '12px' }}>
-                  <strong>Verify OCR numbers before saving:</strong> Local browser OCR can misread faded or skewed
-                  pharmacy bills. Check brand, PTR, PTC, and stock below.
+                  Please double-check the scanned prices and medicine names before adding them.
                 </div>
                 <div class="table-wrap" style={{ 'margin-bottom': '12px' }}>
                   <table>
                     <thead>
                       <tr>
-                        <th>Brand</th>
-                        <th>Generic / Salt</th>
+                        <th>Medicine</th>
+                        <th>Salt / Generic</th>
                         <th>Manufacturer</th>
                         <th>PTR</th>
-                        <th>PTC</th>
+                        <th>Price (PTC)</th>
                         <th>Stock</th>
                       </tr>
                     </thead>
@@ -758,7 +882,7 @@ export default function App() {
                               <input
                                 type="number"
                                 step="0.01"
-                                style={{ width: '90px' }}
+                                class="narrow"
                                 value={item.ptr}
                                 onInput={(e) => updateOcrItem(i(), 'ptr', parseFloat(e.currentTarget.value) || 0)}
                               />
@@ -767,7 +891,7 @@ export default function App() {
                               <input
                                 type="number"
                                 step="0.01"
-                                style={{ width: '90px' }}
+                                class="narrow"
                                 value={item.ptc}
                                 onInput={(e) => updateOcrItem(i(), 'ptc', parseFloat(e.currentTarget.value) || 0)}
                               />
@@ -775,7 +899,7 @@ export default function App() {
                             <td>
                               <input
                                 type="text"
-                                style={{ width: '130px' }}
+                                class="med"
                                 value={item.stock_status}
                                 onInput={(e) => updateOcrItem(i(), 'stock_status', e.currentTarget.value)}
                               />
@@ -788,32 +912,14 @@ export default function App() {
                 </div>
                 <div class="row-inline">
                   <button type="button" class="btn primary" onClick={stageOcrItems}>
-                    Stage {ocrReviewItems().length} Verified OCR Rows
+                    Add {ocrReviewItems().length} Items
                   </button>
-                  <button
-                    type="button"
-                    class="btn"
-                    onClick={() => {
-                      setOcrReviewItems([]);
-                      setOcrRawText('');
-                    }}
-                  >
-                    Discard
-                  </button>
+                  <button type="button" class="btn" onClick={() => setOcrReviewItems([])}>Cancel</button>
                 </div>
               </Show>
 
-              <Show when={ocrRawText()}>
-                <details style={{ 'margin-top': '10px' }}>
-                  <summary class="muted" style={{ cursor: 'pointer' }}>View raw OCR text</summary>
-                  <pre class="poster-url" style={{ 'white-space': 'pre-wrap', 'text-align': 'left', 'margin-top': '6px' }}>
-                    {ocrRawText()}
-                  </pre>
-                </details>
-              </Show>
-
               <Show when={csvHeaders().length > 0}>
-                <div class="form-grid" style={{ margin: '12px 0' }}>
+                <div class="form-grid" style={{ margin: '14px 0' }}>
                   <For each={STOCK_COLUMNS}>
                     {(col) => (
                       <div class="field">
@@ -827,7 +933,7 @@ export default function App() {
                             }))
                           }
                         >
-                          <option value={-1}>— Skip —</option>
+                          <option value={-1}>Skip</option>
                           <For each={csvHeaders()}>
                             {(h, i) => <option value={i()}>{h}</option>}
                           </For>
@@ -838,7 +944,7 @@ export default function App() {
                 </div>
                 <div class="row-inline">
                   <button type="button" class="btn primary" onClick={applyCsvImport}>
-                    Stage {csvRows().length} Rows
+                    Import {csvRows().length} Medicines
                   </button>
                   <button
                     type="button"
@@ -855,8 +961,8 @@ export default function App() {
             </section>
 
             <section class="card">
-              <h3 style={{ margin: '0 0 10px' }}>Tab 2: {STOCK_TAB} ({stock().length} rows)</h3>
-              <form class="form-grid" style={{ 'margin-bottom': '14px' }} onSubmit={addMedicineRow}>
+              <h3 class="section-title">Medicines ({stock().length})</h3>
+              <form class="form-grid" style={{ 'margin-bottom': '16px' }} onSubmit={addMedicineRow}>
                 <div class="field">
                   <label>Brand Name</label>
                   <input
@@ -867,7 +973,7 @@ export default function App() {
                   />
                 </div>
                 <div class="field">
-                  <label>Generic / Salt</label>
+                  <label>Salt / Generic</label>
                   <input
                     type="text"
                     value={newRow().generic_name}
@@ -883,7 +989,7 @@ export default function App() {
                   />
                 </div>
                 <div class="field">
-                  <label>PTR (INR)</label>
+                  <label>PTR (₹)</label>
                   <input
                     type="number"
                     step="0.01"
@@ -892,7 +998,7 @@ export default function App() {
                   />
                 </div>
                 <div class="field">
-                  <label>PTC (INR)</label>
+                  <label>Price / PTC (₹)</label>
                   <input
                     type="number"
                     step="0.01"
@@ -908,8 +1014,8 @@ export default function App() {
                     onInput={(e) => setNewRow((r) => ({ ...r, stock_status: e.currentTarget.value }))}
                   />
                 </div>
-                <div style={{ 'grid-column': '1 / -1' }}>
-                  <button type="submit" class="btn primary">Add Row</button>
+                <div class="full">
+                  <button type="submit" class="btn">Add Medicine</button>
                 </div>
               </form>
 
@@ -917,12 +1023,12 @@ export default function App() {
                 <table>
                   <thead>
                     <tr>
-                      <th>Brand</th>
-                      <th>Generic</th>
+                      <th>Medicine</th>
+                      <th>Salt / Generic</th>
                       <th>Manufacturer</th>
                       <th class="num">PTR</th>
-                      <th class="num">PTC</th>
-                      <th>Status</th>
+                      <th class="num">Price</th>
+                      <th>Stock</th>
                       <th />
                     </tr>
                   </thead>
@@ -938,7 +1044,7 @@ export default function App() {
                           <td>{item.stock_status}</td>
                           <td class="num">
                             <button type="button" class="btn danger" onClick={() => removeRow(i())}>
-                              Delete
+                              Remove
                             </button>
                           </td>
                         </tr>
@@ -946,252 +1052,80 @@ export default function App() {
                     </For>
                   </tbody>
                 </table>
+                <Show when={stock().length === 0}>
+                  <p class="muted center-state">No medicines added yet. Import a file or add one above.</p>
+                </Show>
+              </div>
+            </section>
+          </Show>
+
+          <Show when={ownerTab() === 'qr'}>
+            <Show when={registryEnabled}>
+              <section class="card no-print">
+                <h3 class="section-title">Custom Pharmacy Link</h3>
+                <p class="muted" style={{ margin: '0 0 10px' }}>
+                  Claim a short, memorable link for your counter poster.
+                </p>
+                <form class="row-inline" onSubmit={(e) => void handleClaimUsername(e)}>
+                  <input
+                    type="text"
+                    style={{ flex: '1 1 240px' }}
+                    placeholder="e.g. sharma-medical"
+                    value={usernameDraft()}
+                    onInput={(e) => setUsernameDraft(e.currentTarget.value)}
+                  />
+                  <button class="btn primary" type="submit" disabled={busy()}>
+                    {claimedUsername() ? 'Update Link' : 'Claim Link'}
+                  </button>
+                </form>
+              </section>
+            </Show>
+
+            <section class="card">
+              <div class="poster">
+                <div class="pill" style={{ 'margin-bottom': '8px' }}>Verified Price &amp; Stock List</div>
+                <h2>{info().pharmacy_name || 'Your Pharmacy'}</h2>
+                <p class="muted" style={{ margin: '0 0 4px' }}>
+                  License: <strong>{info().license_number || '—'}</strong>
+                </p>
+                <p class="muted" style={{ margin: 0 }}>
+                  {info().premises_address || ''}
+                </p>
+                <Show when={qrDataUrl()}>
+                  <img src={qrDataUrl()} alt="Pharmacy Counter QR Code" />
+                </Show>
+                <p style={{ margin: '0 0 8px', 'font-weight': 600, 'font-size': '14px' }}>
+                  Scan to view live medicine stock &amp; prices
+                </p>
+                <div class="poster-url">{shareUrl()}</div>
+              </div>
+
+              <div class="row-inline no-print" style={{ 'justify-content': 'center', 'margin-top': '18px' }}>
+                <button
+                  type="button"
+                  class="btn"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(shareUrl());
+                    setNotice('Copied public link.');
+                  }}
+                >
+                  Copy Link
+                </button>
+                <a class="btn" href={shareUrl()} target="_blank" rel="noreferrer">
+                  Open Live Page
+                </a>
+                <button type="button" class="btn primary" onClick={() => window.print()}>
+                  Print Poster
+                </button>
+                <Show when={qrDataUrl()}>
+                  <a class="btn" href={qrDataUrl()} download="pharmacy-qr-poster.png">
+                    Download PNG
+                  </a>
+                </Show>
               </div>
             </section>
           </Show>
         </Show>
-      </Show>
-
-      {/* ==================== PUBLIC VIEW ==================== */}
-      <Show when={role() === 'public'}>
-        <section class="card no-print">
-          <form class="row-inline" onSubmit={openPublicFromInput}>
-            <input
-              type="text"
-              style={{ flex: '1 1 320px' }}
-              placeholder="Paste public Google Sheet ID or URL to simulate QR scan"
-              value={publicSheetInput()}
-              onInput={(e) => setPublicSheetInput(e.currentTarget.value)}
-            />
-            <button type="submit" class="btn primary" disabled={busy()}>
-              {busy() ? 'Fetching…' : 'Fetch Public Sheet'}
-            </button>
-          </form>
-        </section>
-
-        <Show when={publicInfo()}>
-          {(infoData) => (
-            <>
-              <section class="card">
-                <div class="profile-grid">
-                  <Show
-                    when={infoData().pharmacist_photo_url}
-                    fallback={<div class="avatar">No<br />Photo</div>}
-                  >
-                    <img class="avatar" src={infoData().pharmacist_photo_url} alt={infoData().pharmacist_name} />
-                  </Show>
-                  <div>
-                    <div class="profile-title">
-                      <h2>{infoData().pharmacy_name || 'Unnamed Pharmacy'}</h2>
-                      <span class="pill">{infoData().pharmacy_type} Pharmacy</span>
-                      <span class="pill">{publicFromCache() ? '60s Cache' : 'Live gviz/tq'}</span>
-                    </div>
-                    <div class="meta-grid">
-                      <div class="meta-item">
-                        <span>License Number</span>
-                        <strong>{infoData().license_number || '—'}</strong>
-                      </div>
-                      <div class="meta-item">
-                        <span>Licensee Name</span>
-                        <strong>{infoData().licensee_name || '—'}</strong>
-                      </div>
-                      <div class="meta-item">
-                        <span>Appointed Pharmacist</span>
-                        <strong>{infoData().pharmacist_name || '—'}</strong>
-                      </div>
-                      <div class="meta-item">
-                        <span>Pharmacist Reg. No.</span>
-                        <strong>{infoData().pharmacist_reg_no || '—'}</strong>
-                      </div>
-                      <div class="meta-item">
-                        <span>Premises Address</span>
-                        <strong>{infoData().premises_address || '—'}</strong>
-                      </div>
-                      <div class="meta-item">
-                        <span>Last Updated</span>
-                        <strong>{formatDate(infoData().last_updated)}</strong>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </section>
-
-              <section class="card">
-                <div class="controls">
-                  <input
-                    type="search"
-                    placeholder="Search brand, generic salt, or manufacturer..."
-                    value={publicSearch()}
-                    onInput={(e) => setPublicSearch(e.currentTarget.value)}
-                  />
-                  <select
-                    aria-label="Stock filter"
-                    value={publicFilter()}
-                    onChange={(e) => setPublicFilter(e.currentTarget.value as 'all' | 'in' | 'out')}
-                  >
-                    <option value="all">All Stock ({publicStock().length})</option>
-                    <option value="in">In Stock</option>
-                    <option value="out">Out of Stock</option>
-                  </select>
-                </div>
-
-                <div class="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Brand</th>
-                        <th>Generic / Salt</th>
-                        <th>Manufacturer</th>
-                        <Show when={infoData().pharmacy_type === 'Hospital'}>
-                          <th class="num">PTR (₹)</th>
-                        </Show>
-                        <th class="num">PTC (₹)</th>
-                        <th>Stock</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <For each={filteredPublicStock()}>
-                        {(item) => {
-                          const isOut = () => item.stock_status.toLowerCase().includes('out');
-                          return (
-                            <tr>
-                              <td><strong>{item.brand_name}</strong></td>
-                              <td>{item.generic_name}</td>
-                              <td>{item.manufacturer_name}</td>
-                              <Show when={infoData().pharmacy_type === 'Hospital'}>
-                                <td class="num">₹{item.ptr.toFixed(2)}</td>
-                              </Show>
-                              <td class="num">₹{item.ptc.toFixed(2)}</td>
-                              <td>
-                                <span class={`pill ${isOut() ? 'out' : ''}`}>{item.stock_status}</span>
-                              </td>
-                            </tr>
-                          );
-                        }}
-                      </For>
-                    </tbody>
-                  </table>
-                  <Show when={filteredPublicStock().length === 0}>
-                    <p class="muted" style={{ 'text-align': 'center', padding: '16px 0 6px' }}>
-                      No matching medicines found.
-                    </p>
-                  </Show>
-                </div>
-              </section>
-            </>
-          )}
-        </Show>
-      </Show>
-
-      {/* ==================== QR POSTER ==================== */}
-      <Show when={role() === 'qr'}>
-        <section class="card">
-          <Show
-            when={activeShareSheetId()}
-            fallback={
-              <p class="muted" style={{ 'text-align': 'center' }}>
-                Sign in as a Client and create your sheet (or load a public Sheet ID) to generate a live QR poster.
-              </p>
-            }
-          >
-            <div class="poster">
-              <div class="pill" style={{ 'margin-bottom': '8px' }}>UPFSDA Compliance Portal</div>
-              <h2>{(sheetId() ? info().pharmacy_name : publicInfo()?.pharmacy_name) || 'Pharmacy'}</h2>
-              <p class="muted" style={{ margin: '0 0 6px' }}>
-                License No:{' '}
-                <strong>{(sheetId() ? info().license_number : publicInfo()?.license_number) || '—'}</strong>
-              </p>
-              <Show when={qrDataUrl()}>
-                <img src={qrDataUrl()} alt="Pharmacy QR Code" />
-              </Show>
-              <p style={{ margin: '0 0 8px', 'font-weight': 600, 'font-size': '14px' }}>
-                Scan for live medicine stock, PTR &amp; PTC prices
-              </p>
-              <div class="poster-url">{publicPortalUrl()}</div>
-            </div>
-            <div class="row-inline no-print" style={{ 'justify-content': 'center', 'margin-top': '16px' }}>
-              <button
-                type="button"
-                class="btn"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(publicPortalUrl());
-                  setStatusMsg('Copied public QR link to clipboard.');
-                }}
-              >
-                Copy Public Link
-              </button>
-              <a class="btn" href={publicPortalUrl()} target="_blank" rel="noreferrer">
-                Open Public Page
-              </a>
-              <button type="button" class="btn primary" onClick={() => window.print()}>
-                Print Poster
-              </button>
-              <Show when={qrDataUrl()}>
-                <a class="btn" href={qrDataUrl()} download="upfsda-qr-poster.png">
-                  Download QR PNG
-                </a>
-              </Show>
-            </div>
-          </Show>
-        </section>
-      </Show>
-
-      {/* ==================== ADMIN VIEW ==================== */}
-      <Show when={role() === 'admin'}>
-        <section class="card">
-          <h3 style={{ margin: '0 0 10px' }}>Diagnostics &amp; Sheet Controls</h3>
-          <div class="meta-grid" style={{ 'margin-bottom': '14px' }}>
-            <div class="meta-item">
-              <span>Current Origin</span>
-              <code>{origin()}</code>
-            </div>
-            <div class="meta-item">
-              <span>OAuth Configured</span>
-              <strong>{GOOGLE_CLIENT_ID ? 'Yes (build-time)' : 'Missing'}</strong>
-            </div>
-            <div class="meta-item">
-              <span>GIS Script Loaded</span>
-              <strong>{isGisLoaded() ? 'Yes' : 'Not yet'}</strong>
-            </div>
-            <div class="meta-item">
-              <span>OAuth Scope</span>
-              <code>{DRIVE_FILE_SCOPE}</code>
-            </div>
-            <div class="meta-item">
-              <span>Session Status</span>
-              <strong>{isSignedIn() ? 'Authenticated' : 'Signed out'}</strong>
-            </div>
-            <div class="meta-item">
-              <span>Active Sheet ID</span>
-              <code>{activeShareSheetId() || 'None'}</code>
-            </div>
-            <div class="meta-item">
-              <span>Public Link Sharing</span>
-              <strong>
-                {isPublicShared() === null ? 'Unknown' : isPublicShared() ? 'Anyone: Viewer' : 'Restricted'}
-              </strong>
-            </div>
-          </div>
-
-          <Show when={sheetId()}>
-            <div class="row-inline">
-              <a
-                class="btn"
-                href={`https://docs.google.com/spreadsheets/d/${sheetId()}/edit`}
-                target="_blank"
-                rel="noreferrer"
-              >
-                Open Sheet in Google Drive
-              </a>
-              <button type="button" class="btn" disabled={busy()} onClick={() => void repairPublicSharing()}>
-                Re-apply Public Viewer Permission
-              </button>
-              <button type="button" class="btn primary" disabled={busy()} onClick={() => void initializeNewSheet()}>
-                Re-initialize New Sheet
-              </button>
-            </div>
-          </Show>
-        </section>
       </Show>
     </div>
   );

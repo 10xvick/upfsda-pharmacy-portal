@@ -10,6 +10,7 @@ import {
   STOCK_TAB,
 } from '../src/googleApi.ts';
 import { detectHeaderRow, parseOcrBillLines } from '../src/importers.ts';
+import { buildPublicPharmacyUrl, isValidUsername, normalizeUsername } from '../src/registry.ts';
 import {
   autoMapHeaders,
   extractSheetId,
@@ -114,4 +115,15 @@ assert.equal(ocrItems[0].ptr, 98.5);
 assert.equal(ocrItems[0].ptc, 155);
 assert.equal(ocrItems[1].ptc, 33.8);
 
-console.log('ALL TESTS PASSED (9/9)');
+// 10. Username normalization & validation
+assert.equal(normalizeUsername('  Sharma Medical Store!  '), 'sharma-medical-store');
+assert.equal(isValidUsername('sharma-medical'), true);
+assert.equal(isValidUsername('ab'), false);
+
+// 11. Dynamic base URL QR link builder
+assert.equal(
+  buildPublicPharmacyUrl({ sheetId: 'ABC123456789012345', baseUrl: 'https://mycustomdomain.in/rx/' }),
+  'https://mycustomdomain.in/rx/?id=ABC123456789012345',
+);
+
+console.log('ALL TESTS PASSED (11/11)');

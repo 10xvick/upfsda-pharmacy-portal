@@ -5,7 +5,7 @@ export const REGISTRY_SHEET_ID = (env.VITE_REGISTRY_SHEET_ID ?? '').trim();
 export const REGISTRY_WEBAPP_URL = (env.VITE_REGISTRY_WEBAPP_URL ?? '').trim();
 export const REGISTRY_TAB = 'Registry';
 
-export type PharmacyStatus = 'active' | 'overdue' | 'suspended';
+export type PharmacyStatus = 'active' | 'overdue' | 'suspended' | 'reset';
 
 export interface RegistryEntry {
   username: string;
@@ -13,11 +13,68 @@ export interface RegistryEntry {
   status: PharmacyStatus;
 }
 
+export interface StatusPermissions {
+  publicVisible: boolean;
+  blurPhoto: boolean;
+  maskSensitiveFields: boolean;
+  canSave: boolean;
+  requiresReset: boolean;
+  publicMessage: string;
+  ownerMessage: string;
+}
+
 export function normalizeStatus(raw: string | undefined | null): PharmacyStatus {
   const val = String(raw ?? '').trim().toLowerCase();
+  if (val === 'reset') return 'reset';
   if (val === 'overdue' || val === 'due' || val === 'pending') return 'overdue';
   if (val === 'suspended' || val === 'blocked' || val === 'inactive' || val === 'paused') return 'suspended';
   return 'active';
+}
+
+export function getStatusPermissions(status: PharmacyStatus): StatusPermissions {
+  switch (status) {
+    case 'overdue':
+      return {
+        publicVisible: true,
+        blurPhoto: true,
+        maskSensitiveFields: true,
+        canSave: false,
+        requiresReset: false,
+        publicMessage: 'Subscription renewal pending — some details on this listing are hidden until renewed.',
+        ownerMessage: 'Subscription renewal is overdue. Save & Publish is paused and some public details are hidden.',
+      };
+    case 'suspended':
+      return {
+        publicVisible: false,
+        blurPhoto: true,
+        maskSensitiveFields: true,
+        canSave: false,
+        requiresReset: false,
+        publicMessage: 'This pharmacy listing is temporarily suspended.',
+        ownerMessage: 'Your listing is currently suspended. Updates are disabled until reactivated.',
+      };
+    case 'reset':
+      return {
+        publicVisible: false,
+        blurPhoto: true,
+        maskSensitiveFields: true,
+        canSave: false,
+        requiresReset: true,
+        publicMessage: 'This pharmacy listing has been removed or reset.',
+        ownerMessage: 'Your listing was reset by the administrator. You can set up a fresh pharmacy page below.',
+      };
+    case 'active':
+    default:
+      return {
+        publicVisible: true,
+        blurPhoto: false,
+        maskSensitiveFields: false,
+        canSave: true,
+        requiresReset: false,
+        publicMessage: '',
+        ownerMessage: '',
+      };
+  }
 }
 
 export function normalizeUsername(raw: string): string {

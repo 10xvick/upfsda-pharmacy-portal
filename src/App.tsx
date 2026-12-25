@@ -15,6 +15,7 @@ import {
   buildPublicPharmacyUrl,
   extractUsernameFromPath,
   getAppBasePath,
+  getStatusPermissions,
   isValidUsername,
   lookupRegistryBySheetId,
   lookupRegistryByUsername,
@@ -142,6 +143,9 @@ export default function App() {
   const isSignedIn = createMemo(() => Boolean(accessToken()) && Date.now() < tokenExpiresAt());
   const registryEnabled = Boolean(REGISTRY_SHEET_ID && REGISTRY_WEBAPP_URL);
 
+  const publicPerms = createMemo(() => getStatusPermissions(publicStatus()));
+  const ownerPerms = createMemo(() => getStatusPermissions(ownerStatus()));
+
   const shareUrl = createMemo(() => {
     const u = claimedUsername();
     if (!u) return '';
@@ -226,12 +230,18 @@ export default function App() {
       setPublicLoading(true);
       try {
         const entry = await lookupRegistryByUsername(targetUser);
-        if (!entry || entry.status === 'suspended') {
+        if (!entry) {
           setPublicError('This pharmacy listing is unavailable or not active.');
           setPublicLoading(false);
           return;
         }
+        const perms = getStatusPermissions(entry.status);
         setPublicStatus(entry.status);
+        if (!perms.publicVisible) {
+          setPublicError(perms.publicMessage);
+          setPublicLoading(false);
+          return;
+        }
         await loadPublicById(entry.sheetId);
       } catch {
         setPublicError('This page is busy right now. Please refresh in a few seconds.');
@@ -316,8 +326,8 @@ export default function App() {
 
   async function handleSave() {
     clearAlerts();
-    if (ownerStatus() !== 'active') {
-      setErrorMsg('Stock updates are paused while your subscription renewal is pending.');
+    if (!ownerPerms().canSave) {
+      setErrorMsg(ownerPerms().ownerMessage || 'Updates are currently disabled for this listing.');
       return;
     }
     const token = accessToken();
@@ -335,6 +345,34 @@ export default function App() {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch {
       setErrorMsg('Could not save changes right now. Please try again in a moment.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResetAndSetupAgain() {
+    clearAlerts();
+    const token = accessToken();
+    if (!token) return;
+    setBusy(true);
+    try {
+      const initial: PharmacyInfo = { ...EMPTY_PHARMACY, last_updated: new Date().toISOString() };
+      const newSheetId = await createPortalSpreadsheet(token, initial, []);
+      setSheetId(newSheetId);
+      setInfo(initial);
+      setStock([]);
+      setClaimedUsername('');
+      setOwnerStatus('active');
+      setDirty(false);
+      setOwnerTab('profile');
+      try {
+        localStorage.removeItem(USERNAME_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+      setNotice('Fresh pharmacy setup created. Add your details and claim a new link.');
+    } catch {
+      setErrorMsg('Could not reset your setup right now. Please try again.');
     } finally {
       setBusy(false);
     }
@@ -585,10 +623,8 @@ export default function App() {
         <Show when={!publicLoading() && publicInfo()}>
           {(infoData) => (
             <>
-              <Show when={publicStatus() === 'overdue'}>
-                <div class="banner warn">
-                  Subscription renewal pending — some details on this listing are hidden until renewed.
-                </div>
+              <Show when={publicPerms().publicMessage}>
+                <div class="banner warn">{publicPerms().publicMessage}</div>
               </Show>
               <section class="card">
                 <div class="profile-grid">
@@ -597,7 +633,7 @@ export default function App() {
                     fallback={<div class="avatar">No Photo</div>}
                   >
                     <img
-                      class={`avatar ${publicStatus() === 'overdue' ? 'blurred' : ''}`}
+                      class={`avatar ${publicPerms().blurPhoto ? 'blurred' : ''}`}
                       src={infoData().pharmacist_photo_url}
                       alt={infoData().pharmacist_name}
                     />
@@ -611,7 +647,7 @@ export default function App() {
                       <div class="meta-item">
                         <span>Drug License</span>
                         <strong>
-                          {publicStatus() === 'overdue'
+                          {publicPerms().maskSensitiveFields
                             ? maskValue(infoData().license_number || '')
                             : infoData().license_number || '—'}
                         </strong>
@@ -619,7 +655,7 @@ export default function App() {
                       <div class="meta-item">
                         <span>Licensee</span>
                         <strong>
-                          {publicStatus() === 'overdue'
+                          {publicPerms().maskSensitiveFields
                             ? maskValue(infoData().licensee_name || '')
                             : infoData().licensee_name || '—'}
                         </strong>
@@ -631,7 +667,7 @@ export default function App() {
                       <div class="meta-item">
                         <span>Registration No.</span>
                         <strong>
-                          {publicStatus() === 'overdue'
+                          {publicPerms().maskSensitiveFields
                             ? maskValue(infoData().pharmacist_reg_no || '')
                             : infoData().pharmacist_reg_no || '—'}
                         </strong>
@@ -639,7 +675,7 @@ export default function App() {
                       <div class="meta-item">
                         <span>Address</span>
                         <strong>
-                          {publicStatus() === 'overdue'
+                          {publicPerms().maskSensitiveFields
                             ? maskValue(infoData().premises_address || '')
                             : infoData().premises_address || '—'}
                         </strong>
@@ -773,12 +809,18 @@ export default function App() {
         </Show>
 
         <Show when={isSignedIn()}>
-          <Show when={ownerStatus() !== 'active'}>
-            <div class="banner warn no-print">
-              {ownerStatus() === 'suspended'
-                ? 'Your listing is currently suspended. Updates are disabled until reactivated.'
-                : 'Subscription renewal is overdue. Save & Publish is paused and some public details are hidden.'}
-            </div>
+          <Show when={ownerPerms().ownerMessage}>
+            <div class="banner warn no-print">{ownerPerms().ownerMessage}</div>
+          </Show>
+          <Show when={ownerPerms().requiresReset}>
+            <section class="card center-state">
+              <p class="muted" style={{ margin: '0 0 14px' }}>
+                This site was reset by the administrator. Click below to start a fresh pharmacy setup.
+              </p>
+              <button class="btn primary" disabled={busy()} onClick={() => void handleResetAndSetupAgain()}>
+                {busy() ? 'Creating…' : 'Set Up Again'}
+              </button>
+            </section>
           </Show>
           <div class="action-bar no-print">
             <div class="muted">
@@ -793,7 +835,7 @@ export default function App() {
               </Show>
               <button
                 class="btn primary"
-                disabled={busy() || ownerStatus() !== 'active'}
+                disabled={busy() || !ownerPerms().canSave}
                 onClick={() => void handleSave()}
               >
                 {busy() ? 'Publishing…' : 'Save & Publish'}

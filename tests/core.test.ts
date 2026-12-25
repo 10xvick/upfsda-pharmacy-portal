@@ -13,6 +13,7 @@ import { detectHeaderRow, parseOcrBillLines } from '../src/importers.ts';
 import {
   buildPublicPharmacyUrl,
   extractUsernameFromPath,
+  getStatusPermissions,
   isValidUsername,
   maskValue,
   normalizeStatus,
@@ -147,8 +148,35 @@ assert.equal(extractUsernameFromPath('/jyotipharma', '/'), 'jyotipharma');
 assert.equal(extractUsernameFromPath('/upfsda-pharmacy-portal/jyotipharma', '/upfsda-pharmacy-portal/'), 'jyotipharma');
 assert.equal(extractUsernameFromPath('/upfsda-pharmacy-portal/', '/upfsda-pharmacy-portal/'), null);
 assert.equal(normalizeStatus('overdue'), 'overdue');
+assert.equal(normalizeStatus('due'), 'overdue');
 assert.equal(normalizeStatus('suspended'), 'suspended');
+assert.equal(normalizeStatus('reset'), 'reset');
 assert.equal(normalizeStatus(''), 'active');
 assert.equal(maskValue('UP-LKO-2024-11982'), 'UP••••••••82');
 
-console.log('ALL TESTS PASSED (12/12)');
+// 13. Verify gating permissions for every status level
+const activePerms = getStatusPermissions('active');
+assert.equal(activePerms.publicVisible, true);
+assert.equal(activePerms.blurPhoto, false);
+assert.equal(activePerms.maskSensitiveFields, false);
+assert.equal(activePerms.canSave, true);
+assert.equal(activePerms.requiresReset, false);
+
+const overduePerms = getStatusPermissions('overdue');
+assert.equal(overduePerms.publicVisible, true);
+assert.equal(overduePerms.blurPhoto, true);
+assert.equal(overduePerms.maskSensitiveFields, true);
+assert.equal(overduePerms.canSave, false);
+assert.equal(overduePerms.requiresReset, false);
+
+const suspendedPerms = getStatusPermissions('suspended');
+assert.equal(suspendedPerms.publicVisible, false);
+assert.equal(suspendedPerms.canSave, false);
+assert.equal(suspendedPerms.requiresReset, false);
+
+const resetPerms = getStatusPermissions('reset');
+assert.equal(resetPerms.publicVisible, false);
+assert.equal(resetPerms.canSave, false);
+assert.equal(resetPerms.requiresReset, true);
+
+console.log('ALL TESTS PASSED (13/13)');

@@ -41,7 +41,44 @@ type OwnerTab = 'profile' | 'stock' | 'qr';
 const MAPPING_STORAGE_KEY = 'upfsda_csv_mapping_v1';
 const THEME_STORAGE_KEY = 'upfsda_theme';
 const USERNAME_STORAGE_KEY = 'upfsda_username_v1';
+const SESSION_STORAGE_KEY = 'upfsda_auth_session_v1';
 const GOOGLE_CLIENT_ID = ((import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined) ?? '').trim();
+
+function saveAuthSession(token: string, expiresAt: number) {
+  try {
+    sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ accessToken: token, expiresAt }));
+  } catch {
+    // ignore
+  }
+}
+
+function readAuthSession(): { accessToken: string; expiresAt: number } | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { accessToken?: unknown; expiresAt?: unknown };
+    if (
+      typeof parsed.accessToken === 'string' &&
+      parsed.accessToken &&
+      typeof parsed.expiresAt === 'number' &&
+      parsed.expiresAt > Date.now() + 60_000
+    ) {
+      return { accessToken: parsed.accessToken, expiresAt: parsed.expiresAt };
+    }
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function clearAuthSession() {
+  try {
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 function getInitialTheme(): 'light' | 'dark' {
   const attr = document.documentElement.getAttribute('data-theme');
@@ -284,8 +321,66 @@ export default function App() {
         setPublicError('This page is busy right now. Please refresh in a few seconds.');
         setPublicLoading(false);
       }
+      return;
+    }
+
+    // Restore valid owner session across page reloads (no re-login popup within token lifetime)
+    const savedSession = readAuthSession();
+    if (savedSession) {
+      setBusy(true);
+      try {
+        setAccessToken(savedSession.accessToken);
+        setTokenExpiresAt(savedSession.expiresAt);
+        await loadOwnerWorkspace(savedSession.accessToken, false);
+      } catch {
+        clearAuthSession();
+        setAccessToken('');
+        setTokenExpiresAt(0);
+        setSheetId('');
+      } finally {
+        setBusy(false);
+      }
     }
   });
+
+  async function loadOwnerWorkspace(token: string, showWelcome = true) {
+    const existing = await findPortalSpreadsheet(token);
+    if (existing) {
+      setSheetId(existing.id);
+      const data = await loadPortalDataAuthenticated(token, existing.id);
+      setInfo(data.info);
+      setStock(data.stock);
+      setDirty(false);
+      const entry = await lookupRegistryBySheetId(existing.id).catch(() => null);
+      if (entry) {
+        setClaimedUsername(entry.username);
+        setOwnerStatus(entry.status);
+        try {
+          localStorage.setItem(USERNAME_STORAGE_KEY, entry.username);
+        } catch {
+          // ignore
+        }
+      } else {
+        setClaimedUsername('');
+        setOwnerStatus('active');
+        try {
+          localStorage.removeItem(USERNAME_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+      }
+      if (showWelcome) setNotice('Welcome back. Your pharmacy listing is loaded.');
+    } else {
+      const initial: PharmacyInfo = { ...EMPTY_PHARMACY, last_updated: new Date().toISOString() };
+      const createdId = await createPortalSpreadsheet(token, initial, []);
+      setSheetId(createdId);
+      setInfo(initial);
+      setStock([]);
+      setDirty(false);
+      setOwnerTab('profile');
+      setNotice('Account created. Fill in your pharmacy details and save to generate your QR code.');
+    }
+  }
 
   async function handleSignIn() {
     clearAlerts();
@@ -298,43 +393,8 @@ export default function App() {
       const { accessToken: token, expiresAt } = await requestGoogleAccessToken(GOOGLE_CLIENT_ID, 'select_account');
       setAccessToken(token);
       setTokenExpiresAt(expiresAt);
-
-      const existing = await findPortalSpreadsheet(token);
-      if (existing) {
-        setSheetId(existing.id);
-        const data = await loadPortalDataAuthenticated(token, existing.id);
-        setInfo(data.info);
-        setStock(data.stock);
-        setDirty(false);
-        const entry = await lookupRegistryBySheetId(existing.id).catch(() => null);
-        if (entry) {
-          setClaimedUsername(entry.username);
-          setOwnerStatus(entry.status);
-          try {
-            localStorage.setItem(USERNAME_STORAGE_KEY, entry.username);
-          } catch {
-            // ignore
-          }
-        } else {
-          setClaimedUsername('');
-          setOwnerStatus('active');
-          try {
-            localStorage.removeItem(USERNAME_STORAGE_KEY);
-          } catch {
-            // ignore
-          }
-        }
-        setNotice('Welcome back. Your pharmacy listing is loaded.');
-      } else {
-        const initial: PharmacyInfo = { ...EMPTY_PHARMACY, last_updated: new Date().toISOString() };
-        const createdId = await createPortalSpreadsheet(token, initial, []);
-        setSheetId(createdId);
-        setInfo(initial);
-        setStock([]);
-        setDirty(false);
-        setOwnerTab('profile');
-        setNotice('Account created. Fill in your pharmacy details and save to generate your QR code.');
-      }
+      saveAuthSession(token, expiresAt);
+      await loadOwnerWorkspace(token, true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (msg.includes('403') || msg.toLowerCase().includes('sharing')) {
@@ -353,6 +413,7 @@ export default function App() {
     if (token && window.google?.accounts?.oauth2?.revoke) {
       window.google.accounts.oauth2.revoke(token, () => {});
     }
+    clearAuthSession();
     setAccessToken('');
     setTokenExpiresAt(0);
     setSheetId('');

@@ -3,7 +3,7 @@
  * Attach this to the Admin's read-only Google Sheet.
  *
  * Columns in "Registry" tab:
- *   A: username | B: sheetId | C: createdAt | D: status (dropdown: active, overdue, suspended, reset) | E: ownerHash (SHA-256 of Google sub; private, not exported)
+ *   A: username | B: sheetId | C: createdAt | D: status (dropdown: active, overdue, suspended, reset) | E: ownerHash (SHA-256 of Google sub; private) | F: ownerEmail (private, not exported)
  *
  * Optional Script Properties (Project Settings -> Script Properties) for automatic CDN sync:
  *   - GITHUB_TOKEN    : Fine-grained PAT with `actions: write` on the repo
@@ -55,7 +55,28 @@ function onRegistryEdit(e) {
   // Ignore header row edits and columns outside A:D
   if (e.range.getLastRow() < 2) return;
   if (e.range.getColumn() > 4) return;
-  scheduleRegistrySync();
+  scheduleRegistrySync(false);
+
+  // Notify owner by email when admin changes a single row's Status dropdown (col D)
+  if (e.range.getColumn() === 4 && e.range.getNumRows() === 1) {
+    var rowIdx = e.range.getRow();
+    var rowVals = sheet.getRange(rowIdx, 1, 1, 6).getValues()[0];
+    var username = String(rowVals[0] || '').trim();
+    var status = String(rowVals[3] || '').trim().toLowerCase();
+    var ownerEmail = String(rowVals[5] || '').trim();
+    if (username && ownerEmail && status) {
+      sendPortalEmail_(
+        ownerEmail,
+        'UPFSDA Pharmacy Portal status update / स्थिति अपडेट: ' + username,
+        'English:\n' +
+          'Your pharmacy listing "' + username + '" status has been updated to: ' + status.toUpperCase() + '.\n' +
+          'Changes go live within 1-2 minutes.\n\n' +
+          'हिन्दी:\n' +
+          'आपकी फ़ार्मेसी लिस्टिंग "' + username + '" की स्थिति बदलकर ' + status.toUpperCase() + ' कर दी गई है।\n' +
+          'ये बदलाव 1-2 मिनट में लाइव हो जाएंगे।'
+      );
+    }
+  }
 }
 
 function scheduleRegistrySync(hasLock) {
@@ -76,6 +97,9 @@ function scheduleRegistrySync(hasLock) {
     ScriptApp.newTrigger(SYNC_HANDLER_NAME).timeBased().after(SYNC_DEBOUNCE_MS).create();
     props.setProperty(SYNC_TIMER_FLAG, '1');
     return true;
+  } catch (err) {
+    // Never fail a valid pharmacy registration if trigger permission/quota fails
+    return false;
   } finally {
     if (lock) lock.releaseLock();
   }
@@ -186,7 +210,9 @@ function doPost(e) {
       return jsonResponse({ ok: false, error: 'Unauthorized: you can only register a link for your own pharmacy sheet.' });
     }
 
-    var callerOwnerHash = getOwnerHash_(accessToken);
+    var identity = getCallerIdentity_(accessToken);
+    var callerOwnerHash = identity.ownerHash;
+    var callerEmail = identity.email;
     var sheet = ensureRegistrySheet();
     var values = sheet.getDataRange().getValues();
     for (var i = 1; i < values.length; i++) {
@@ -194,12 +220,26 @@ function doPost(e) {
       var existingSheet = String(values[i][1] || '').trim();
       var existingStatus = String(values[i][3] || 'active').toLowerCase().trim() || 'active';
       var existingOwnerHash = String(values[i][4] || '').trim();
+      var existingEmail = String(values[i][5] || '').trim();
 
       if (existingUser === username && existingSheet !== sheetId) {
         // Allow same Google account to reclaim its username after deleting/replacing its Sheet
         if (callerOwnerHash && existingOwnerHash && callerOwnerHash === existingOwnerHash) {
-          sheet.getRange(i + 1, 1, 1, 5).setValues([[username, sheetId, new Date().toISOString(), existingStatus, callerOwnerHash]]);
+          var reclaimedEmail = callerEmail || existingEmail;
+          sheet.getRange(i + 1, 1, 1, 6).setValues([[username, sheetId, new Date().toISOString(), existingStatus, callerOwnerHash, reclaimedEmail]]);
           scheduleRegistrySync(true);
+          sendPortalEmail_(
+            reclaimedEmail,
+            'Pharmacy link reclaimed / फ़ार्मेसी लिंक पुनः सक्रिय: ' + username,
+            'English:\n' +
+              'Your pharmacy link "' + username + '" is now linked to your new Google Sheet.\n' +
+              'Status: ' + existingStatus.toUpperCase() + '\n' +
+              'Updates go live within 1-2 minutes.\n\n' +
+              'हिन्दी:\n' +
+              'आपका फ़ार्मेसी लिंक "' + username + '" अब आपकी नई Google Sheet से जुड़ गया है।\n' +
+              'स्थिति: ' + existingStatus.toUpperCase() + '\n' +
+              'अपडेट 1-2 मिनट में लाइव हो जाएंगे।'
+          );
           return jsonResponse({ ok: true, username: username, status: existingStatus, reclaimed: true });
         }
         return jsonResponse({ ok: false, error: 'That name is already taken. Try another one.' });
@@ -207,16 +247,37 @@ function doPost(e) {
       if (existingSheet === sheetId) {
         // Preserve admin-controlled status so owners cannot reset overdue/suspended themselves
         var nextHash = callerOwnerHash || existingOwnerHash;
-        sheet.getRange(i + 1, 1, 1, 5).setValues([[username, sheetId, new Date().toISOString(), existingStatus, nextHash]]);
+        var nextEmail = callerEmail || existingEmail;
+        sheet.getRange(i + 1, 1, 1, 6).setValues([[username, sheetId, new Date().toISOString(), existingStatus, nextHash, nextEmail]]);
         if (existingUser !== username) {
           scheduleRegistrySync(true);
+          sendPortalEmail_(
+            nextEmail,
+            'Pharmacy link updated / फ़ार्मेसी लिंक अपडेट: ' + username,
+            'English:\n' +
+              'Your pharmacy link has been updated to "' + username + '".\n' +
+              'Changes go live within 1-2 minutes.\n\n' +
+              'हिन्दी:\n' +
+              'आपका फ़ार्मेसी लिंक अपडेट करके "' + username + '" कर दिया गया है।\n' +
+              'ये बदलाव 1-2 मिनट में लाइव हो जाएंगे।'
+          );
         }
         return jsonResponse({ ok: true, username: username, status: existingStatus });
       }
     }
 
-    sheet.appendRow([username, sheetId, new Date().toISOString(), 'active', callerOwnerHash]);
+    sheet.appendRow([username, sheetId, new Date().toISOString(), 'active', callerOwnerHash, callerEmail]);
     scheduleRegistrySync(true);
+    sendPortalEmail_(
+      callerEmail,
+      'Your UPFSDA pharmacy link is publishing / फ़ार्मेसी लिंक लाइव हो रहा है: ' + username,
+      'English:\n' +
+        'Your custom pharmacy link "' + username + '" has been registered.\n' +
+        'It will go live within 1-2 minutes.\n\n' +
+        'हिन्दी:\n' +
+        'आपका कस्टम फ़ार्मेसी लिंक "' + username + '" रजिस्टर हो गया है।\n' +
+        'यह 1-2 मिनट में लाइव हो जाएगा।'
+    );
     return jsonResponse({ ok: true, username: username, status: 'active' });
   } catch (err) {
     return jsonResponse({ ok: false, error: 'Please try again later.' });
@@ -246,27 +307,46 @@ function verifySheetOwnership(sheetId, accessToken) {
   );
 }
 
-function getOwnerHash_(accessToken) {
+function getCallerIdentity_(accessToken) {
   try {
     var res = UrlFetchApp.fetch('https://openidconnect.googleapis.com/v1/userinfo', {
       method: 'get',
       headers: { Authorization: 'Bearer ' + accessToken },
       muteHttpExceptions: true,
     });
-    if (res.getResponseCode() !== 200) return '';
+    if (res.getResponseCode() !== 200) return { ownerHash: '', email: '' };
     var info = JSON.parse(res.getContentText() || '{}');
     var sub = String(info.sub || '').trim();
-    if (!sub) return '';
-    var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, sub, Utilities.Charset.UTF_8);
+    var email = String(info.email || '').trim().toLowerCase();
     var hex = '';
-    for (var i = 0; i < digest.length; i++) {
-      var b = digest[i] < 0 ? digest[i] + 256 : digest[i];
-      var s = b.toString(16);
-      hex += s.length === 1 ? '0' + s : s;
+    if (sub) {
+      var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, sub, Utilities.Charset.UTF_8);
+      for (var i = 0; i < digest.length; i++) {
+        var b = digest[i] < 0 ? digest[i] + 256 : digest[i];
+        var s = b.toString(16);
+        hex += s.length === 1 ? '0' + s : s;
+      }
     }
-    return hex;
+    return { ownerHash: hex, email: email };
   } catch (err) {
-    return '';
+    return { ownerHash: '', email: '' };
+  }
+}
+
+function sendPortalEmail_(to, subject, body) {
+  try {
+    if (!to || to.indexOf('@') === -1) return false;
+    if (MailApp.getRemainingDailyQuota() <= 0) return false;
+    MailApp.sendEmail({
+      to: to,
+      subject: subject,
+      body: body,
+      name: 'UPFSDA Pharmacy Portal',
+    });
+    return true;
+  } catch (err) {
+    // Never fail registration or edits if email quota/permission fails
+    return false;
   }
 }
 
@@ -277,13 +357,16 @@ function ensureRegistrySheet() {
     sheet.setName('Registry');
   }
   if (sheet.getLastRow() === 0) {
-    sheet.appendRow(['username', 'sheetId', 'createdAt', 'status', 'ownerHash']);
+    sheet.appendRow(['username', 'sheetId', 'createdAt', 'status', 'ownerHash', 'ownerEmail']);
   } else {
     if (String(sheet.getRange(1, 4).getValue() || '').trim() !== 'status') {
       sheet.getRange(1, 4).setValue('status');
     }
     if (String(sheet.getRange(1, 5).getValue() || '').trim() !== 'ownerHash') {
       sheet.getRange(1, 5).setValue('ownerHash');
+    }
+    if (String(sheet.getRange(1, 6).getValue() || '').trim() !== 'ownerEmail') {
+      sheet.getRange(1, 6).setValue('ownerEmail');
     }
   }
   return sheet;

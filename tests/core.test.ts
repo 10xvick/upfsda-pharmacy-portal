@@ -13,6 +13,7 @@ import { detectHeaderRow, parseOcrBillLines } from '../src/importers.ts';
 import {
   buildPublicPharmacyUrl,
   buildRegistryShards,
+  checkStaticRegistryLive,
   extractUsernameFromPath,
   getRegistryShardKey,
   getStatusPermissions,
@@ -219,7 +220,7 @@ const calledUrls: string[] = [];
 const mockStaticFetch = (async (input: string | URL | Request) => {
   const url = String(input);
   calledUrls.push(url);
-  if (url.endsWith('/r/jy.json')) {
+  if (url.includes('/r/jy.json')) {
     return new Response(JSON.stringify(shards.jy), {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -254,4 +255,27 @@ assert.equal(
   'Static registry mode must never fall back to master Google Sheet',
 );
 
-console.log('ALL TESTS PASSED (14/14)');
+// 15. checkStaticRegistryLive verifies matching sheetId and rejects stale/missing shards
+assert.equal(
+  await checkStaticRegistryLive('jyotipharma', '1S0ZJHUc-umuuL9_pPePpGDKLmaThr4zMnzO118--ai4', {
+    basePath: '/',
+    fetchFn: mockStaticFetch,
+  }),
+  true,
+);
+assert.equal(
+  await checkStaticRegistryLive('jyotipharma', 'WRONG_SHEET_ID', {
+    basePath: '/',
+    fetchFn: mockStaticFetch,
+  }),
+  false,
+);
+assert.equal(
+  await checkStaticRegistryLive('zz-nonexistent', '1S0ZJHUc-umuuL9_pPePpGDKLmaThr4zMnzO118--ai4', {
+    basePath: '/',
+    fetchFn: mockStaticFetch,
+  }),
+  false,
+);
+
+console.log('ALL TESTS PASSED (15/15)');

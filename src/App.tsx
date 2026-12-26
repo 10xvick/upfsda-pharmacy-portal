@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onMount, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import Papa from 'papaparse';
 import QRCode from 'qrcode';
 import {
@@ -13,6 +13,7 @@ import { detectHeaderRow, parseSpreadsheetFile, runBillImageOcr } from './import
 import { compressPhotoToDataUrl } from './photo';
 import {
   buildPublicPharmacyUrl,
+  checkStaticRegistryLive,
   extractUsernameFromPath,
   getAppBasePath,
   getStatusPermissions,
@@ -97,6 +98,42 @@ export default function App() {
   );
   const [ownerStatus, setOwnerStatus] = createSignal<PharmacyStatus>('active');
   const [usernameDraft, setUsernameDraft] = createSignal('');
+  const [linkPublishState, setLinkPublishState] = createSignal<'idle' | 'publishing' | 'live' | 'timeout'>('idle');
+  let publishTimer: ReturnType<typeof setInterval> | undefined;
+
+  function stopPublishPoll() {
+    if (publishTimer !== undefined) {
+      clearInterval(publishTimer);
+      publishTimer = undefined;
+    }
+  }
+
+  onCleanup(stopPublishPoll);
+
+  function startPublishPoll(username: string, currentSheetId: string) {
+    stopPublishPoll();
+    setLinkPublishState('publishing');
+    let attempts = 0;
+    const maxAttempts = 24; // 24 * 10s = 4 minutes max
+
+    const check = async () => {
+      attempts += 1;
+      const live = await checkStaticRegistryLive(username, currentSheetId);
+      if (live) {
+        stopPublishPoll();
+        setLinkPublishState('live');
+        setNotice(`Your custom link is live: ${buildPublicPharmacyUrl({ username })}`);
+        return;
+      }
+      if (attempts >= maxAttempts) {
+        stopPublishPoll();
+        setLinkPublishState('timeout');
+      }
+    };
+
+    void check();
+    publishTimer = setInterval(() => void check(), 10_000);
+  }
 
   // Public storefront state
   const [publicLoading, setPublicLoading] = createSignal(false);
@@ -415,7 +452,8 @@ export default function App() {
     } catch {
       // ignore
     }
-    setNotice(`Your custom link is ready: ${buildPublicPharmacyUrl({ username: result.username })}`);
+    setNotice(`Link saved! Publishing ${buildPublicPharmacyUrl({ username: result.username })} (~1–2 min)...`);
+    startPublishPoll(result.username, sheetId());
   }
 
   function updateInfo<K extends keyof PharmacyInfo>(key: K, value: PharmacyInfo[K]) {
@@ -1185,6 +1223,21 @@ export default function App() {
                     {claimedUsername() ? 'Update Link' : 'Claim Link'}
                   </button>
                 </form>
+                <Show when={linkPublishState() === 'publishing'}>
+                  <p class="muted" style={{ margin: '10px 0 0', 'font-size': '13px' }}>
+                    Publishing your link to the CDN (~1–2 minutes). Checking automatically every 10 seconds…
+                  </p>
+                </Show>
+                <Show when={linkPublishState() === 'live'}>
+                  <p style={{ margin: '10px 0 0', 'font-size': '13px', color: 'var(--success, #15803d)', 'font-weight': 600 }}>
+                    Your link is live and ready to share!
+                  </p>
+                </Show>
+                <Show when={linkPublishState() === 'timeout'}>
+                  <p class="muted" style={{ margin: '10px 0 0', 'font-size': '13px' }}>
+                    Your link is saved and still publishing in the background. Please refresh in a minute.
+                  </p>
+                </Show>
               </section>
             </Show>
 

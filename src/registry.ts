@@ -296,3 +296,29 @@ export function buildPublicPharmacyUrl(options: { username?: string; origin?: st
   const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
   return `${origin}${normalizedBase}${encodeURIComponent(cleanUser)}`;
 }
+
+export async function checkStaticRegistryLive(
+  username: string,
+  expectedSheetId: string,
+  options?: { basePath?: string; fetchFn?: typeof fetch },
+): Promise<boolean> {
+  const clean = normalizeUsername(username);
+  const cleanId = expectedSheetId.trim();
+  if (!clean || !cleanId) return false;
+  const basePath = options?.basePath ?? getAppBasePath();
+  const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
+  const doFetch = options?.fetchFn ?? fetch;
+  try {
+    const shardKey = getRegistryShardKey(clean);
+    const res = await doFetch(`${normalizedBase}r/${encodeURIComponent(shardKey)}.json?t=${Date.now()}`, {
+      cache: 'no-store',
+    });
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (!res.ok || !contentType.includes('application/json')) return false;
+    const shardData = (await res.json()) as RegistryShardMap;
+    const entry = resolveEntryFromShard(shardData, clean);
+    return Boolean(entry && entry.sheetId === cleanId);
+  } catch {
+    return false;
+  }
+}

@@ -126,7 +126,9 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
   let nextTriggerId = 1;
   const activeTriggers: Array<{ id: number; handler: string; kind: string; afterMs?: number }> = [];
   const githubDispatches: Array<{ url: string; payload: string }> = [];
-  const rows: string[][] = [['username', 'sheetId', 'createdAt', 'status', 'ownerHash']];
+  const sentEmails: Array<{ to: string; subject: string; body: string }> = [];
+  let remainingEmailQuota = 100;
+  const rows: string[][] = [['username', 'sheetId', 'createdAt', 'status', 'ownerHash', 'ownerEmail']];
 
   const mockSpreadsheet = {
     getName: () => 'Registry',
@@ -215,12 +217,21 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
         if (url.includes('openidconnect.googleapis.com/v1/userinfo')) {
           const auth = opts?.headers?.Authorization ?? '';
           if (auth === 'Bearer token-owner-a') {
-            return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ sub: 'google-sub-owner-a' }) };
+            return {
+              getResponseCode: () => 200,
+              getContentText: () => JSON.stringify({ sub: 'google-sub-owner-a', email: 'owner-a@example.com' }),
+            };
           }
           if (auth === 'Bearer token-owner-b') {
-            return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ sub: 'google-sub-owner-b' }) };
+            return {
+              getResponseCode: () => 200,
+              getContentText: () => JSON.stringify({ sub: 'google-sub-owner-b', email: 'owner-b@example.com' }),
+            };
           }
-          return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ sub: 'google-sub-default' }) };
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify({ sub: 'google-sub-default', email: '' }),
+          };
         }
         if (url.includes('googleapis.com/drive/v3/files/')) {
           const valid = url.includes('VALID_SHEET_ID_');
@@ -240,6 +251,14 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
           return { getResponseCode: () => 204, getContentText: () => '' };
         }
         throw new Error(`Unexpected fetch URL in mock: ${url}`);
+      },
+    },
+    MailApp: {
+      getRemainingDailyQuota: () => remainingEmailQuota,
+      sendEmail: (msg: { to: string; subject: string; body: string }) => {
+        if (remainingEmailQuota <= 0) throw new Error('Quota exceeded');
+        remainingEmailQuota -= 1;
+        sentEmails.push(msg);
       },
     },
     Utilities: {
@@ -262,7 +281,15 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
   const fn = sandbox as unknown as {
     setupTriggers: () => void;
     doPost: (e: { postData: { contents: string } }) => string;
-    onRegistryEdit: (e: { range: { getSheet: () => { getName: () => string }; getLastRow: () => number; getColumn: () => number } }) => void;
+    onRegistryEdit: (e: {
+      range: {
+        getSheet: () => { getName: () => string; getRange: typeof mockSpreadsheet.getRange };
+        getRow?: () => number;
+        getLastRow: () => number;
+        getNumRows?: () => number;
+        getColumn: () => number;
+      };
+    }) => void;
     runRegistrySync: () => boolean;
   };
 
@@ -286,8 +313,8 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
   assert.equal(githubDispatches.length, 0);
 
   // Header row edit or col > 4 edit must NOT schedule syncs
-  fn.onRegistryEdit({ range: { getSheet: () => ({ getName: () => 'Registry' }), getLastRow: () => 1, getColumn: () => 1 } });
-  fn.onRegistryEdit({ range: { getSheet: () => ({ getName: () => 'Registry' }), getLastRow: () => 2, getColumn: () => 5 } });
+  fn.onRegistryEdit({ range: { getSheet: () => mockSpreadsheet, getRow: () => 1, getLastRow: () => 1, getNumRows: () => 1, getColumn: () => 1 } });
+  fn.onRegistryEdit({ range: { getSheet: () => mockSpreadsheet, getRow: () => 2, getLastRow: () => 2, getNumRows: () => 1, getColumn: () => 5 } });
   assert.equal(activeTriggers.filter((t) => t.handler === 'runRegistrySync').length, 0);
 
   // Burst 1: 500 valid registrations + 500 admin status edits in the same minute
@@ -307,7 +334,7 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
   }
   for (let i = 0; i < 500; i++) {
     fn.onRegistryEdit({
-      range: { getSheet: () => ({ getName: () => 'Registry' }), getLastRow: () => i + 2, getColumn: () => 4 },
+      range: { getSheet: () => mockSpreadsheet, getRow: () => i + 2, getLastRow: () => i + 2, getNumRows: () => 1, getColumn: () => 4 },
     });
   }
 
@@ -325,7 +352,7 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
   // Burst 2: 500 more edits after first sync -> schedules cleanly again (1 trigger -> 1 dispatch)
   for (let i = 0; i < 500; i++) {
     fn.onRegistryEdit({
-      range: { getSheet: () => ({ getName: () => 'Registry' }), getLastRow: () => 2, getColumn: () => 4 },
+      range: { getSheet: () => mockSpreadsheet, getRow: () => 2, getLastRow: () => 2, getNumRows: () => 1, getColumn: () => 4 },
     });
   }
   assert.equal(activeTriggers.filter((t) => t.handler === 'runRegistrySync').length, 1);
@@ -335,6 +362,7 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
   assert.equal(activeTriggers.filter((t) => t.handler === 'runRegistrySync').length, 0);
 
   // Reclaim flow: owner A claims name -> admin marks overdue -> owner B cannot hijack -> owner A reclaims with new Sheet & preserves overdue
+  const emailsBefore = sentEmails.length;
   const regA = JSON.parse(
     fn.doPost({
       postData: {
@@ -347,11 +375,45 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
     }),
   );
   assert.equal(regA.ok, true);
+  assert.equal(sentEmails.length, emailsBefore + 1);
+  assert.equal(sentEmails[sentEmails.length - 1].to, 'owner-a@example.com');
   const reclaimRow = rows.find((r) => r[0] === 'reclaim-meds')!;
+  const reclaimRowIndex = rows.findIndex((r) => r[0] === 'reclaim-meds') + 1;
   assert.match(reclaimRow[4], /^[a-f0-9]{64}$/);
   assert.equal(reclaimRow[4].includes('google-sub'), false);
-  // Admin sets status to overdue
+  assert.equal(reclaimRow[5], 'owner-a@example.com');
+  // Admin sets status to overdue via edit trigger -> triggers status email
   reclaimRow[3] = 'overdue';
+  fn.onRegistryEdit({
+    range: {
+      getSheet: () => mockSpreadsheet,
+      getRow: () => reclaimRowIndex,
+      getLastRow: () => reclaimRowIndex,
+      getNumRows: () => 1,
+      getColumn: () => 4,
+    },
+  });
+  assert.equal(sentEmails.length, emailsBefore + 2);
+  assert.match(sentEmails[sentEmails.length - 1].body, /OVERDUE/);
+  assert.match(sentEmails[sentEmails.length - 1].body, /English:/);
+  assert.match(sentEmails[sentEmails.length - 1].body, /हिन्दी:/);
+
+  // Zero email quota must NOT break registration
+  remainingEmailQuota = 0;
+  const regNoQuota = JSON.parse(
+    fn.doPost({
+      postData: {
+        contents: JSON.stringify({
+          username: 'quota-meds',
+          sheetId: 'VALID_SHEET_ID_QUOTA',
+          accessToken: 'token-owner-a',
+        }),
+      },
+    }),
+  );
+  assert.equal(regNoQuota.ok, true);
+  assert.equal(sentEmails.length, emailsBefore + 2);
+  remainingEmailQuota = 100;
 
   // Owner B tries to hijack -> MUST FAIL
   const hijackB = JSON.parse(
@@ -387,7 +449,7 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
   assert.equal(reclaimRow[3], 'overdue');
 
   // Legacy row without ownerHash cannot be hijacked by owner B
-  rows.push(['legacy-shop', 'VALID_SHEET_ID_LEGACY', '2026-12-01T00:00:00.000Z', 'active', '']);
+  rows.push(['legacy-shop', 'VALID_SHEET_ID_LEGACY', '2026-12-01T00:00:00.000Z', 'active', '', '']);
   const hijackLegacy = JSON.parse(
     fn.doPost({
       postData: {

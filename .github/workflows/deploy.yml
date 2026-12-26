@@ -1,9 +1,12 @@
-name: Deploy to GitHub Pages
+name: Build, Sync Registry & Deploy
 
 on:
   push:
     branches: ['main']
   workflow_dispatch:
+  schedule:
+    # Low-frequency safety net in case a prior dispatch failed
+    - cron: '17 3 * * *'
 
 permissions:
   contents: read
@@ -11,12 +14,15 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
-  cancel-in-progress: true
+  group: registry-sync
+  # Let the running deploy finish and keep at most 1 follow-up run queued
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      HAS_CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,9 +36,29 @@ jobs:
           VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
           VITE_REGISTRY_SHEET_ID: ${{ vars.VITE_REGISTRY_SHEET_ID }}
           VITE_REGISTRY_WEBAPP_URL: ${{ vars.VITE_REGISTRY_WEBAPP_URL }}
+          VITE_STATIC_REGISTRY: '1'
+      - name: Export sharded registry JSON
+        run: npm run export:registry
+        env:
+          VITE_REGISTRY_SHEET_ID: ${{ vars.VITE_REGISTRY_SHEET_ID }}
+          REGISTRY_OUT_DIR: dist/r
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
+      - name: Deploy to Cloudflare Workers Static Assets
+        if: env.HAS_CF_TOKEN == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          for attempt in 1 2 3; do
+            if npx --yes wrangler deploy; then
+              exit 0
+            fi
+            echo "wrangler deploy attempt $attempt failed; retrying..."
+            sleep $((attempt * 5))
+          done
+          exit 1
 
   deploy:
     environment:

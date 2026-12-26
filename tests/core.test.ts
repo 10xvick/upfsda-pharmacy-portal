@@ -12,12 +12,17 @@ import {
 import { detectHeaderRow, parseOcrBillLines } from '../src/importers.ts';
 import {
   buildPublicPharmacyUrl,
+  buildRegistryShards,
   extractUsernameFromPath,
+  getRegistryShardKey,
   getStatusPermissions,
   isValidUsername,
+  lookupRegistryByUsername,
   maskValue,
   normalizeStatus,
   normalizeUsername,
+  parseRegistryEntriesFromGviz,
+  resolveEntryFromShard,
 } from '../src/registry.ts';
 import {
   autoMapHeaders,
@@ -179,4 +184,74 @@ assert.equal(resetPerms.publicVisible, false);
 assert.equal(resetPerms.canSave, false);
 assert.equal(resetPerms.requiresReset, true);
 
-console.log('ALL TESTS PASSED (13/13)');
+// 14. Static registry sharding & lookup (zero gviz hits when static mode is on)
+assert.equal(getRegistryShardKey('jyotipharma'), 'jy');
+assert.equal(getRegistryShardKey('a'), 'a_');
+assert.equal(getRegistryShardKey(''), '__');
+
+const registryGviz = stripGvizJsonp(
+  `google.visualization.Query.setResponse({"table":{"rows":[
+    {"c":[{"v":"username"},{"v":"sheetId"},{"v":"createdAt"},{"v":"status"}]},
+    {"c":[{"v":"jyotipharma"},{"v":"1S0ZJHUc-umuuL9_pPePpGDKLmaThr4zMnzO118--ai4"},{"v":"2026-12-25"},{"v":"active"}]},
+    {"c":[{"v":"sharma-meds"},{"v":"1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"},{"v":"2026-12-25"},{"v":"overdue"}]},
+    {"c":[{"v":"bad"},{"v":""},{"v":"2026-12-25"},{"v":"active"}]},
+    {"c":[{"v":"deleted-shop"},{"v":"1XxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"},{"v":"2026-12-25"},{"v":"reset"}]}
+  ]}});`,
+);
+const parsedEntries = parseRegistryEntriesFromGviz(registryGviz);
+assert.equal(parsedEntries.length, 3);
+const shards = buildRegistryShards(parsedEntries);
+assert.deepEqual(shards.jy, {
+  jyotipharma: { s: '1S0ZJHUc-umuuL9_pPePpGDKLmaThr4zMnzO118--ai4' },
+});
+assert.deepEqual(shards.sh, {
+  'sharma-meds': { s: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', st: 'overdue' },
+});
+assert.deepEqual(shards.de, {
+  'deleted-shop': { s: '1XxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', st: 'reset' },
+});
+assert.equal(resolveEntryFromShard(shards.jy, 'jyotipharma')?.status, 'active');
+assert.equal(resolveEntryFromShard(shards.sh, 'sharma-meds')?.status, 'overdue');
+assert.equal(resolveEntryFromShard(shards.de, 'deleted-shop')?.status, 'reset');
+assert.equal(resolveEntryFromShard(shards.jy, 'toString'), null);
+
+const calledUrls: string[] = [];
+const mockStaticFetch = (async (input: string | URL | Request) => {
+  const url = String(input);
+  calledUrls.push(url);
+  if (url.endsWith('/r/jy.json')) {
+    return new Response(JSON.stringify(shards.jy), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+  // Simulate Cloudflare SPA HTML fallback for prefix with 0 pharmacies
+  return new Response('<!doctype html><html></html>', {
+    status: 200,
+    headers: { 'content-type': 'text/html' },
+  });
+}) as typeof fetch;
+
+const hit = await lookupRegistryByUsername('jyotipharma', 'sheet-id', {
+  staticRegistry: true,
+  basePath: '/',
+  fetchFn: mockStaticFetch,
+});
+assert.deepEqual(hit, {
+  username: 'jyotipharma',
+  sheetId: '1S0ZJHUc-umuuL9_pPePpGDKLmaThr4zMnzO118--ai4',
+  status: 'active',
+});
+const miss = await lookupRegistryByUsername('zz-nonexistent', 'sheet-id', {
+  staticRegistry: true,
+  basePath: '/',
+  fetchFn: mockStaticFetch,
+});
+assert.equal(miss, null);
+assert.equal(
+  calledUrls.some((u) => u.includes('docs.google.com')),
+  false,
+  'Static registry mode must never fall back to master Google Sheet',
+);
+
+console.log('ALL TESTS PASSED (14/14)');

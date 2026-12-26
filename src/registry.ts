@@ -3,6 +3,7 @@ import { stripGvizJsonp } from './utils.ts';
 const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
 export const REGISTRY_SHEET_ID = (env.VITE_REGISTRY_SHEET_ID ?? '').trim();
 export const REGISTRY_WEBAPP_URL = (env.VITE_REGISTRY_WEBAPP_URL ?? '').trim();
+export const STATIC_REGISTRY_ENABLED = (env.VITE_STATIC_REGISTRY ?? '').trim() === '1';
 export const REGISTRY_TAB = 'Registry';
 
 export type PharmacyStatus = 'active' | 'overdue' | 'suspended' | 'reset';
@@ -12,6 +13,13 @@ export interface RegistryEntry {
   sheetId: string;
   status: PharmacyStatus;
 }
+
+export interface RegistryShardEntry {
+  s: string;
+  st?: PharmacyStatus;
+}
+
+export type RegistryShardMap = Record<string, RegistryShardEntry>;
 
 export interface StatusPermissions {
   publicVisible: boolean;
@@ -115,15 +123,99 @@ export function extractUsernameFromPath(pathname: string, basePath?: string): st
   return isValidUsername(clean) ? clean : null;
 }
 
+export function getRegistryShardKey(username: string): string {
+  const clean = normalizeUsername(username);
+  if (!clean) return '__';
+  return clean.slice(0, 2).padEnd(2, '_');
+}
+
+export function resolveEntryFromShard(
+  shard: RegistryShardMap | null | undefined,
+  username: string,
+): RegistryEntry | null {
+  const clean = normalizeUsername(username);
+  if (!clean || !shard || typeof shard !== 'object') return null;
+  const raw = Object.prototype.hasOwnProperty.call(shard, clean) ? shard[clean] : undefined;
+  if (!raw || typeof raw.s !== 'string' || !raw.s.trim()) return null;
+  return {
+    username: clean,
+    sheetId: raw.s.trim(),
+    status: normalizeStatus(raw.st ?? 'active'),
+  };
+}
+
+export function parseRegistryEntriesFromGviz(payload: Record<string, unknown>): RegistryEntry[] {
+  const table = payload.table as { rows?: { c?: ({ v?: string | number | null } | null)[] }[] } | undefined;
+  const seen = new Map<string, RegistryEntry>();
+  for (const row of table?.rows ?? []) {
+    const rawUser = String(row.c?.[0]?.v ?? '');
+    const u = normalizeUsername(rawUser);
+    const id = String(row.c?.[1]?.v ?? '').trim();
+    const status = normalizeStatus(String(row.c?.[3]?.v ?? 'active'));
+    if (!isValidUsername(u) || !id) continue;
+    // Skip accidental header row if present in gviz payload
+    if (u === 'username' && id.toLowerCase() === 'sheetid') continue;
+    seen.set(u, { username: u, sheetId: id, status });
+  }
+  return Array.from(seen.values());
+}
+
+export function buildRegistryShards(entries: RegistryEntry[]): Record<string, RegistryShardMap> {
+  const shards: Record<string, RegistryShardMap> = {};
+  for (const entry of entries) {
+    const u = normalizeUsername(entry.username);
+    const id = entry.sheetId.trim();
+    if (!isValidUsername(u) || !id) continue;
+    const key = getRegistryShardKey(u);
+    if (!shards[key]) shards[key] = {};
+    const status = normalizeStatus(entry.status);
+    const record: RegistryShardEntry = status === 'active' ? { s: id } : { s: id, st: status };
+    shards[key][u] = record;
+  }
+  return shards;
+}
+
 export async function lookupRegistryByUsername(
   username: string,
   registrySheetId = REGISTRY_SHEET_ID,
+  options?: {
+    staticRegistry?: boolean;
+    basePath?: string;
+    fetchFn?: typeof fetch;
+  },
 ): Promise<RegistryEntry | null> {
   const clean = normalizeUsername(username);
-  if (!clean || !registrySheetId) return null;
+  if (!clean) return null;
+
+  const useStatic = options?.staticRegistry ?? STATIC_REGISTRY_ENABLED;
+  const basePath = options?.basePath ?? getAppBasePath();
+  const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
+  const doFetch = options?.fetchFn ?? fetch;
+
+  // Fast path: read sharded static JSON from CDN (zero Google Sheets hits)
+  try {
+    const shardKey = getRegistryShardKey(clean);
+    const shardRes = await doFetch(`${normalizedBase}r/${encodeURIComponent(shardKey)}.json`);
+    const contentType = (shardRes.headers.get('content-type') ?? '').toLowerCase();
+    if (shardRes.ok && contentType.includes('application/json')) {
+      const shardData = (await shardRes.json()) as RegistryShardMap;
+      return resolveEntryFromShard(shardData, clean);
+    }
+    // If static registry mode is active, do NOT fall back to the master Sheet
+    // (e.g., when a prefix has 0 pharmacies and Cloudflare returns SPA index.html).
+    if (useStatic) {
+      return null;
+    }
+  } catch {
+    if (useStatic) {
+      return null;
+    }
+  }
+
+  if (!registrySheetId) return null;
 
   const url = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(registrySheetId)}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(REGISTRY_TAB)}`;
-  const res = await fetch(url);
+  const res = await doFetch(url);
   if (res.status === 429) {
     throw new Error('This page is temporarily busy. Please try again in a few seconds.');
   }
@@ -132,16 +224,8 @@ export async function lookupRegistryByUsername(
   }
   const text = await res.text();
   const payload = stripGvizJsonp(text);
-  const table = payload.table as { rows?: { c?: ({ v?: string | number | null } | null)[] }[] } | undefined;
-  for (const row of table?.rows ?? []) {
-    const u = String(row.c?.[0]?.v ?? '').toLowerCase().trim();
-    const id = String(row.c?.[1]?.v ?? '').trim();
-    const status = normalizeStatus(String(row.c?.[3]?.v ?? 'active'));
-    if (u === clean && id) {
-      return { username: u, sheetId: id, status };
-    }
-  }
-  return null;
+  const entries = parseRegistryEntriesFromGviz(payload);
+  return entries.find((e) => e.username === clean) ?? null;
 }
 
 export async function lookupRegistryBySheetId(

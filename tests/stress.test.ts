@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -125,7 +126,7 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
   let nextTriggerId = 1;
   const activeTriggers: Array<{ id: number; handler: string; kind: string; afterMs?: number }> = [];
   const githubDispatches: Array<{ url: string; payload: string }> = [];
-  const rows: string[][] = [['username', 'sheetId', 'createdAt', 'status']];
+  const rows: string[][] = [['username', 'sheetId', 'createdAt', 'status', 'ownerHash']];
 
   const mockSpreadsheet = {
     getName: () => 'Registry',
@@ -210,7 +211,17 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
       }),
     },
     UrlFetchApp: {
-      fetch: (url: string, opts?: { method?: string; payload?: string }) => {
+      fetch: (url: string, opts?: { method?: string; headers?: Record<string, string>; payload?: string }) => {
+        if (url.includes('openidconnect.googleapis.com/v1/userinfo')) {
+          const auth = opts?.headers?.Authorization ?? '';
+          if (auth === 'Bearer token-owner-a') {
+            return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ sub: 'google-sub-owner-a' }) };
+          }
+          if (auth === 'Bearer token-owner-b') {
+            return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ sub: 'google-sub-owner-b' }) };
+          }
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ sub: 'google-sub-default' }) };
+        }
         if (url.includes('googleapis.com/drive/v3/files/')) {
           const valid = url.includes('VALID_SHEET_ID_');
           return {
@@ -230,6 +241,12 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
         }
         throw new Error(`Unexpected fetch URL in mock: ${url}`);
       },
+    },
+    Utilities: {
+      DigestAlgorithm: { SHA_256: 'SHA_256' },
+      Charset: { UTF_8: 'UTF_8' },
+      computeDigest: (_alg: string, input: string) =>
+        Array.from(crypto.createHash('sha256').update(input, 'utf8').digest(), (b) => (b > 127 ? b - 256 : b)),
     },
     ContentService: {
       MimeType: { JSON: 'application/json' },
@@ -317,10 +334,78 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
   assert.equal(githubDispatches.length, 2);
   assert.equal(activeTriggers.filter((t) => t.handler === 'runRegistrySync').length, 0);
 
+  // Reclaim flow: owner A claims name -> admin marks overdue -> owner B cannot hijack -> owner A reclaims with new Sheet & preserves overdue
+  const regA = JSON.parse(
+    fn.doPost({
+      postData: {
+        contents: JSON.stringify({
+          username: 'reclaim-meds',
+          sheetId: 'VALID_SHEET_ID_OLD_A',
+          accessToken: 'token-owner-a',
+        }),
+      },
+    }),
+  );
+  assert.equal(regA.ok, true);
+  const reclaimRow = rows.find((r) => r[0] === 'reclaim-meds')!;
+  assert.match(reclaimRow[4], /^[a-f0-9]{64}$/);
+  assert.equal(reclaimRow[4].includes('google-sub'), false);
+  // Admin sets status to overdue
+  reclaimRow[3] = 'overdue';
+
+  // Owner B tries to hijack -> MUST FAIL
+  const hijackB = JSON.parse(
+    fn.doPost({
+      postData: {
+        contents: JSON.stringify({
+          username: 'reclaim-meds',
+          sheetId: 'VALID_SHEET_ID_NEW_B',
+          accessToken: 'token-owner-b',
+        }),
+      },
+    }),
+  );
+  assert.equal(hijackB.ok, false);
+  assert.equal(reclaimRow[1], 'VALID_SHEET_ID_OLD_A');
+
+  // Owner A reclaims with new Sheet -> MUST SUCCEED and preserve admin status 'overdue'
+  const reclaimA = JSON.parse(
+    fn.doPost({
+      postData: {
+        contents: JSON.stringify({
+          username: 'reclaim-meds',
+          sheetId: 'VALID_SHEET_ID_NEW_A',
+          accessToken: 'token-owner-a',
+        }),
+      },
+    }),
+  );
+  assert.equal(reclaimA.ok, true);
+  assert.equal(reclaimA.reclaimed, true);
+  assert.equal(reclaimA.status, 'overdue');
+  assert.equal(reclaimRow[1], 'VALID_SHEET_ID_NEW_A');
+  assert.equal(reclaimRow[3], 'overdue');
+
+  // Legacy row without ownerHash cannot be hijacked by owner B
+  rows.push(['legacy-shop', 'VALID_SHEET_ID_LEGACY', '2026-12-01T00:00:00.000Z', 'active', '']);
+  const hijackLegacy = JSON.parse(
+    fn.doPost({
+      postData: {
+        contents: JSON.stringify({
+          username: 'legacy-shop',
+          sheetId: 'VALID_SHEET_ID_NEW_B',
+          accessToken: 'token-owner-b',
+        }),
+      },
+    }),
+  );
+  assert.equal(hijackLegacy.ok, false);
+
   console.log(
-    `[STRESS 2/2] Apps Script debounce: 20 spoofed POSTs -> 0 triggers | ` +
+    `[STRESS 2/2] Apps Script debounce & reclaim: 20 spoofed POSTs -> 0 triggers | ` +
       `1,000 valid edits -> 1 trigger -> 1 dispatch | ` +
-      `500 follow-up edits -> 1 trigger -> 1 dispatch | 0 leftover timers`,
+      `500 follow-up edits -> 1 trigger -> 1 dispatch | ` +
+      `ownerHash anti-hijack + reclaim (overdue preserved) PASS`,
   );
 }
 

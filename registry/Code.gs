@@ -3,7 +3,7 @@
  * Attach this to the Admin's read-only Google Sheet.
  *
  * Columns in "Registry" tab:
- *   A: username | B: sheetId | C: createdAt | D: status (dropdown: active, overdue, suspended, reset)
+ *   A: username | B: sheetId | C: createdAt | D: status (dropdown: active, overdue, suspended, reset) | E: ownerHash (SHA-256 of Google sub; private, not exported)
  *
  * Optional Script Properties (Project Settings -> Script Properties) for automatic CDN sync:
  *   - GITHUB_TOKEN    : Fine-grained PAT with `actions: write` on the repo
@@ -58,12 +58,15 @@ function onRegistryEdit(e) {
   scheduleRegistrySync();
 }
 
-function scheduleRegistrySync() {
+function scheduleRegistrySync(hasLock) {
   var props = PropertiesService.getScriptProperties();
   if (!props.getProperty('GITHUB_TOKEN')) return false;
 
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(3000)) return false;
+  var lock = null;
+  if (!hasLock) {
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(3000)) return false;
+  }
   try {
     if (props.getProperty(SYNC_TIMER_FLAG) === '1') {
       return false;
@@ -74,7 +77,7 @@ function scheduleRegistrySync() {
     props.setProperty(SYNC_TIMER_FLAG, '1');
     return true;
   } finally {
-    lock.releaseLock();
+    if (lock) lock.releaseLock();
   }
 }
 
@@ -183,28 +186,37 @@ function doPost(e) {
       return jsonResponse({ ok: false, error: 'Unauthorized: you can only register a link for your own pharmacy sheet.' });
     }
 
+    var callerOwnerHash = getOwnerHash_(accessToken);
     var sheet = ensureRegistrySheet();
     var values = sheet.getDataRange().getValues();
     for (var i = 1; i < values.length; i++) {
       var existingUser = String(values[i][0] || '').toLowerCase().trim();
       var existingSheet = String(values[i][1] || '').trim();
       var existingStatus = String(values[i][3] || 'active').toLowerCase().trim() || 'active';
+      var existingOwnerHash = String(values[i][4] || '').trim();
 
       if (existingUser === username && existingSheet !== sheetId) {
+        // Allow same Google account to reclaim its username after deleting/replacing its Sheet
+        if (callerOwnerHash && existingOwnerHash && callerOwnerHash === existingOwnerHash) {
+          sheet.getRange(i + 1, 1, 1, 5).setValues([[username, sheetId, new Date().toISOString(), existingStatus, callerOwnerHash]]);
+          scheduleRegistrySync(true);
+          return jsonResponse({ ok: true, username: username, status: existingStatus, reclaimed: true });
+        }
         return jsonResponse({ ok: false, error: 'That name is already taken. Try another one.' });
       }
       if (existingSheet === sheetId) {
         // Preserve admin-controlled status so owners cannot reset overdue/suspended themselves
-        sheet.getRange(i + 1, 1, 1, 4).setValues([[username, sheetId, new Date().toISOString(), existingStatus]]);
+        var nextHash = callerOwnerHash || existingOwnerHash;
+        sheet.getRange(i + 1, 1, 1, 5).setValues([[username, sheetId, new Date().toISOString(), existingStatus, nextHash]]);
         if (existingUser !== username) {
-          scheduleRegistrySync();
+          scheduleRegistrySync(true);
         }
         return jsonResponse({ ok: true, username: username, status: existingStatus });
       }
     }
 
-    sheet.appendRow([username, sheetId, new Date().toISOString(), 'active']);
-    scheduleRegistrySync();
+    sheet.appendRow([username, sheetId, new Date().toISOString(), 'active', callerOwnerHash]);
+    scheduleRegistrySync(true);
     return jsonResponse({ ok: true, username: username, status: 'active' });
   } catch (err) {
     return jsonResponse({ ok: false, error: 'Please try again later.' });
@@ -234,6 +246,30 @@ function verifySheetOwnership(sheetId, accessToken) {
   );
 }
 
+function getOwnerHash_(accessToken) {
+  try {
+    var res = UrlFetchApp.fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + accessToken },
+      muteHttpExceptions: true,
+    });
+    if (res.getResponseCode() !== 200) return '';
+    var info = JSON.parse(res.getContentText() || '{}');
+    var sub = String(info.sub || '').trim();
+    if (!sub) return '';
+    var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, sub, Utilities.Charset.UTF_8);
+    var hex = '';
+    for (var i = 0; i < digest.length; i++) {
+      var b = digest[i] < 0 ? digest[i] + 256 : digest[i];
+      var s = b.toString(16);
+      hex += s.length === 1 ? '0' + s : s;
+    }
+    return hex;
+  } catch (err) {
+    return '';
+  }
+}
+
 function ensureRegistrySheet() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ss.getSheetByName('Registry') || ss.getSheets()[0];
@@ -241,9 +277,14 @@ function ensureRegistrySheet() {
     sheet.setName('Registry');
   }
   if (sheet.getLastRow() === 0) {
-    sheet.appendRow(['username', 'sheetId', 'createdAt', 'status']);
-  } else if (String(sheet.getRange(1, 4).getValue() || '').trim() !== 'status') {
-    sheet.getRange(1, 4).setValue('status');
+    sheet.appendRow(['username', 'sheetId', 'createdAt', 'status', 'ownerHash']);
+  } else {
+    if (String(sheet.getRange(1, 4).getValue() || '').trim() !== 'status') {
+      sheet.getRange(1, 4).setValue('status');
+    }
+    if (String(sheet.getRange(1, 5).getValue() || '').trim() !== 'ownerHash') {
+      sheet.getRange(1, 5).setValue('ownerHash');
+    }
   }
   return sheet;
 }

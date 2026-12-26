@@ -3,6 +3,7 @@ import { parseInr } from './utils.ts';
 
 export const SPREADSHEET_TITLE = 'UPFSDA_Pharmacy_Portal';
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const OPENID_SCOPE = 'openid';
 export const INFO_TAB = 'Pharmacy_Info';
 export const STOCK_TAB = 'Stock_And_Pricing';
 
@@ -138,7 +139,7 @@ export function requestGoogleAccessToken(
     }
     const client = oauth2.initTokenClient({
       client_id: clientId,
-      scope: DRIVE_FILE_SCOPE,
+      scope: `${DRIVE_FILE_SCOPE} ${OPENID_SCOPE}`,
       callback: (resp) => {
         if (resp.error || !resp.access_token) {
           reject(new Error(resp.error_description || resp.error || 'Google sign-in failed.'));

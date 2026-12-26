@@ -185,6 +185,7 @@ export default function App() {
   const [info, setInfo] = createSignal<PharmacyInfo>({ ...EMPTY_PHARMACY });
   const [stock, setStock] = createSignal<StockItem[]>([]);
   const [busy, setBusy] = createSignal(false);
+  const [saving, setSaving] = createSignal(false);
   const [notice, setNotice] = createSignal('');
   const [errorMsg, setErrorMsg] = createSignal('');
 
@@ -433,6 +434,7 @@ export default function App() {
     if (!token || !id) return;
 
     setBusy(true);
+    setSaving(true);
     try {
       const updatedInfo: PharmacyInfo = { ...info(), last_updated: new Date().toISOString() };
       await savePortalData(token, id, updatedInfo, stock());
@@ -444,6 +446,7 @@ export default function App() {
     } catch {
       setErrorMsg('Could not save changes right now. Please try again in a moment.');
     } finally {
+      setSaving(false);
       setBusy(false);
     }
   }
@@ -937,7 +940,7 @@ export default function App() {
                 disabled={busy() || !ownerPerms().canSave}
                 onClick={() => void handleSave()}
               >
-                {busy() ? 'Publishing…' : 'Save & Publish'}
+                {saving() ? 'Publishing…' : 'Save & Publish'}
               </button>
               <button class="btn" onClick={handleSignOut}>Sign out</button>
             </div>

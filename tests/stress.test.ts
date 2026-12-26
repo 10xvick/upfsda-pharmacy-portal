@@ -137,6 +137,7 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
     getMaxRows: () => 1000,
     getDataRange: () => ({ getValues: () => rows.map((r) => r.slice()) }),
     appendRow: (r: string[]) => rows.push(r.map(String)),
+    deleteRow: (rowIdx: number) => rows.splice(rowIdx - 1, 1),
     getRange: (row: number, col: number, numRows = 1, numCols = 1) => ({
       getValue: () => rows[row - 1]?.[col - 1] ?? '',
       setValue: (v: string) => {
@@ -463,11 +464,49 @@ async function stressTestAppsScriptDebounce(): Promise<void> {
   );
   assert.equal(hijackLegacy.ok, false);
 
+  // Delist flow: spoofed fails, suspended listing blocked, valid owner delists & frees username
+  const spoofDelist = JSON.parse(
+    fn.doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'delist', sheetId: 'BAD_SHEET_ID_123456', accessToken: 'fake' }),
+      },
+    }),
+  );
+  assert.equal(spoofDelist.ok, false);
+
+  reclaimRow[3] = 'suspended';
+  const suspendedDelist = JSON.parse(
+    fn.doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'delist', sheetId: 'VALID_SHEET_ID_NEW_A', accessToken: 'token-owner-a' }),
+      },
+    }),
+  );
+  assert.equal(suspendedDelist.ok, false);
+  assert.ok(rows.some((r) => r[0] === 'reclaim-meds'));
+
+  reclaimRow[3] = 'active';
+  const delistEmailsBefore = sentEmails.length;
+  const okDelist = JSON.parse(
+    fn.doPost({
+      postData: {
+        contents: JSON.stringify({ action: 'delist', sheetId: 'VALID_SHEET_ID_NEW_A', accessToken: 'token-owner-a' }),
+      },
+    }),
+  );
+  assert.equal(okDelist.ok, true);
+  assert.equal(okDelist.delisted, true);
+  assert.equal(okDelist.username, 'reclaim-meds');
+  assert.equal(rows.some((r) => r[0] === 'reclaim-meds'), false);
+  assert.equal(sentEmails.length, delistEmailsBefore + 1);
+  assert.match(sentEmails[sentEmails.length - 1].body, /English:/);
+  assert.match(sentEmails[sentEmails.length - 1].body, /हिन्दी:/);
+
   console.log(
-    `[STRESS 2/2] Apps Script debounce & reclaim: 20 spoofed POSTs -> 0 triggers | ` +
+    `[STRESS 2/2] Apps Script debounce, reclaim & delist: 20 spoofed POSTs -> 0 triggers | ` +
       `1,000 valid edits -> 1 trigger -> 1 dispatch | ` +
       `500 follow-up edits -> 1 trigger -> 1 dispatch | ` +
-      `ownerHash anti-hijack + reclaim (overdue preserved) PASS`,
+      `ownerHash anti-hijack + reclaim + delist (suspended blocked) PASS`,
   );
 }
 

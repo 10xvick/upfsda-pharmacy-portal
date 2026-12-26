@@ -14,6 +14,7 @@ import { compressPhotoToDataUrl } from './photo';
 import {
   buildPublicPharmacyUrl,
   checkStaticRegistryLive,
+  delistListing,
   extractUsernameFromPath,
   getAppBasePath,
   getStatusPermissions,
@@ -518,6 +519,36 @@ export default function App() {
     }
     setNotice(`Link saved! Publishing ${buildPublicPharmacyUrl({ username: result.username })} (~1–2 min)...`);
     startPublishPoll(result.username, sheetId());
+  }
+
+  async function handleDelist() {
+    clearAlerts();
+    const current = claimedUsername();
+    if (!current) return;
+    if (
+      !window.confirm(
+        `Remove "${current}" from the public portal? Your public link will stop working within 1–2 minutes. Your Google Sheet will stay safely in your Drive.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    const result = await delistListing(sheetId(), accessToken());
+    setBusy(false);
+    if (!result.ok) {
+      setErrorMsg(result.message);
+      return;
+    }
+    stopPublishPoll();
+    setLinkPublishState('idle');
+    setClaimedUsername('');
+    setOwnerStatus('active');
+    try {
+      localStorage.removeItem(USERNAME_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    setNotice('Your listing has been delisted. Your public link will stop working within 1–2 minutes.');
   }
 
   function updateInfo<K extends keyof PharmacyInfo>(key: K, value: PharmacyInfo[K]) {
@@ -1347,6 +1378,14 @@ export default function App() {
                       Download PNG
                     </a>
                   </Show>
+                  <button
+                    type="button"
+                    class="btn danger"
+                    disabled={busy() || ownerStatus() === 'suspended'}
+                    onClick={() => void handleDelist()}
+                  >
+                    Delist Listing
+                  </button>
                 </div>
               </section>
             </Show>

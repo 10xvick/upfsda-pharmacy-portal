@@ -187,27 +187,60 @@ function doPost(e) {
 
   try {
     var body = JSON.parse((e.postData && e.postData.contents) || '{}');
+    var action = String(body.action || 'claim').toLowerCase().trim();
+    var sheetId = String(body.sheetId || '').trim();
+    var accessToken = String(body.accessToken || '').trim();
+
+    if (!/^[a-zA-Z0-9-_]{15,}$/.test(sheetId)) {
+      return jsonResponse({ ok: false, error: 'Invalid sheet identifier.' });
+    }
+    if (!accessToken) {
+      return jsonResponse({ ok: false, error: 'Sign in with Google to manage your pharmacy link.' });
+    }
+
+    if (!verifySheetOwnership(sheetId, accessToken)) {
+      return jsonResponse({ ok: false, error: 'Unauthorized: you can only manage a link for your own pharmacy sheet.' });
+    }
+
+    if (action === 'delist') {
+      var delistSheet = ensureRegistrySheet();
+      var delistValues = delistSheet.getDataRange().getValues();
+      for (var d = 1; d < delistValues.length; d++) {
+        var dUser = String(delistValues[d][0] || '').toLowerCase().trim();
+        var dSheet = String(delistValues[d][1] || '').trim();
+        var dStatus = String(delistValues[d][3] || 'active').toLowerCase().trim() || 'active';
+        var dEmail = String(delistValues[d][5] || '').trim();
+        if (dSheet === sheetId) {
+          if (dStatus === 'suspended') {
+            return jsonResponse({ ok: false, error: 'This listing is suspended by the administrator and cannot be self-deleted.' });
+          }
+          delistSheet.deleteRow(d + 1);
+          scheduleRegistrySync(true);
+          sendPortalEmail_(
+            dEmail,
+            'Pharmacy listing delisted / फ़ार्मेसी लिस्टिंग हटाई गई: ' + dUser,
+            'English:\n' +
+              'Your pharmacy listing "' + dUser + '" has been removed from the public portal.\n' +
+              'Your public link will stop working within 1-2 minutes. Your Google Sheet remains safely in your Drive.\n\n' +
+              'हिन्दी:\n' +
+              'आपकी फ़ार्मेसी लिस्टिंग "' + dUser + '" पब्लिक पोर्टल से हटा दी गई है।\n' +
+              'आपका पब्लिक लिंक 1-2 मिनट में बंद हो जाएगा। आपकी Google Sheet आपके Drive में सुरक्षित है।'
+          );
+          return jsonResponse({ ok: true, delisted: true, username: dUser });
+        }
+      }
+      return jsonResponse({ ok: false, error: 'No active listing found for this pharmacy.' });
+    }
+
     var username = String(body.username || '')
       .toLowerCase()
       .trim()
       .replace(/[^a-z0-9-]+/g, '-')
       .replace(/^-+|-+$/g, '')
       .slice(0, 40);
-    var sheetId = String(body.sheetId || '').trim();
-    var accessToken = String(body.accessToken || '').trim();
 
     if (!/^[a-z0-9][a-z0-9-]{2,39}$/.test(username)) {
       return jsonResponse({ ok: false, error: 'Use 3-40 letters, numbers, or hyphens.' });
-    }
-    if (!/^[a-zA-Z0-9-_]{15,}$/.test(sheetId)) {
-      return jsonResponse({ ok: false, error: 'Invalid sheet identifier.' });
-    }
-    if (!accessToken) {
-      return jsonResponse({ ok: false, error: 'Sign in with Google to claim a pharmacy link.' });
-    }
-
-    if (!verifySheetOwnership(sheetId, accessToken)) {
-      return jsonResponse({ ok: false, error: 'Unauthorized: you can only register a link for your own pharmacy sheet.' });
     }
 
     var identity = getCallerIdentity_(accessToken);

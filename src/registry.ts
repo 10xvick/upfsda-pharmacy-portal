@@ -288,6 +288,36 @@ export async function registerUsername(
   }
 }
 
+export async function delistListing(
+  sheetId: string,
+  accessToken: string,
+  webAppUrl = REGISTRY_WEBAPP_URL,
+): Promise<{ ok: true; username: string } | { ok: false; message: string }> {
+  if (!accessToken) {
+    return { ok: false, message: 'Please sign in with Google again before delisting.' };
+  }
+  if (!webAppUrl) {
+    return { ok: false, message: 'Custom web addresses are not enabled yet.' };
+  }
+  try {
+    const res = await fetch(webAppUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action: 'delist', sheetId, accessToken }),
+    });
+    if (res.status === 429) {
+      return { ok: false, message: 'Service is busy right now. Please try again in a minute.' };
+    }
+    const data = (await res.json()) as { ok?: boolean; error?: string; username?: string };
+    if (!data.ok) {
+      return { ok: false, message: data.error || 'Could not delist your listing right now.' };
+    }
+    return { ok: true, username: data.username ?? '' };
+  } catch {
+    return { ok: false, message: 'Could not delist your listing right now. Please try again later.' };
+  }
+}
+
 export function buildPublicPharmacyUrl(options: { username?: string; origin?: string; basePath?: string }): string {
   const cleanUser = normalizeUsername(options.username ?? '');
   if (!cleanUser) return '';

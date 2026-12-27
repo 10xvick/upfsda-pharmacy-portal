@@ -187,6 +187,7 @@ export default function App() {
   const [stock, setStock] = createSignal<StockItem[]>([]);
   const [busy, setBusy] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
+  const [claimingLink, setClaimingLink] = createSignal(false);
   const [notice, setNotice] = createSignal('');
   const [errorMsg, setErrorMsg] = createSignal('');
 
@@ -504,7 +505,9 @@ export default function App() {
       return;
     }
     setBusy(true);
+    setClaimingLink(true);
     const result = await registerUsername(candidate, sheetId(), accessToken());
+    setClaimingLink(false);
     setBusy(false);
     if (!result.ok) {
       setErrorMsg(result.message);
@@ -517,7 +520,7 @@ export default function App() {
     } catch {
       // ignore
     }
-    setNotice(`Link saved! Publishing ${buildPublicPharmacyUrl({ username: result.username })} (~1–2 min)...`);
+    setNotice('Link saved. It will be live in a few minutes.');
     startPublishPoll(result.username, sheetId());
   }
 
@@ -1315,12 +1318,17 @@ export default function App() {
                     onInput={(e) => setUsernameDraft(e.currentTarget.value)}
                   />
                   <button class="btn primary" type="submit" disabled={busy()}>
-                    {claimedUsername() ? 'Update Link' : 'Claim Link'}
+                    {claimingLink() ? 'Updating…' : claimedUsername() ? 'Update Link' : 'Claim Link'}
                   </button>
                 </form>
+                <Show when={claimingLink()}>
+                  <div class="progress-track" aria-label="Updating link">
+                    <div class="progress-bar" />
+                  </div>
+                </Show>
                 <Show when={linkPublishState() === 'publishing'}>
                   <p class="muted" style={{ margin: '10px 0 0', 'font-size': '13px' }}>
-                    Publishing your link to the CDN (~1–2 minutes). Checking automatically every 10 seconds…
+                    Link saved. It will be live in a few minutes — checking automatically…
                   </p>
                 </Show>
                 <Show when={linkPublishState() === 'live'}>

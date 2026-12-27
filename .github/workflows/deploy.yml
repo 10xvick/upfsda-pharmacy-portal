@@ -69,3 +69,24 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  deploy-apps-script:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    env:
+      HAS_CLASPRC: ${{ secrets.CLASPRC_JSON != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Push & redeploy Apps Script
+        if: env.HAS_CLASPRC == 'true'
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+        working-directory: registry
+        run: |
+          printf '%s' "$CLASPRC_JSON" > "$HOME/.clasprc.json"
+          npx --yes @google/clasp push --force
+          npx --yes @google/clasp deploy -i AKfycbwTJHkOAfxs-lHReoNRPQFGnfWViDgDcte6oYi-YRMro87rlDWQ7_vBkbaP_mAjI4Cp --description "Auto-deploy ${GITHUB_SHA::7}"
+          rm -f "$HOME/.clasprc.json"
